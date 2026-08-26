@@ -1,4 +1,3 @@
-```markdown
 # 🐮 Futu Auto Investor — Professional 24/7 Quantitative Trading System
 
 An institutional-grade, fully automated stock and options quantitative trading engine built on Python and the **Futu OpenAPI (Moomoo OpenD)** gateway. It features a 7-indicator multi-factor scoring model, adaptive risk management with ATR trailing stops, free options chain parsing via Yahoo Finance, and a timezone-aware 24/7 market scheduler.
@@ -34,7 +33,6 @@ An institutional-grade, fully automated stock and options quantitative trading e
 
 ## 📂 Project Architecture
 
-```
 Futu-Auto-Investor/
 ├── config.py              # Central configuration (Strategy, Risk, Watchlist, Modes)
 ├── main.py                # Main entry point (CLI Menu & Execution Engine)
@@ -48,7 +46,6 @@ Futu-Auto-Investor/
 ├── options_trading.py     # Futu options order execution adapter
 ├── requirements.txt       # Python package dependencies
 └── README.md              # Project documentation
-```
 
 ---
 
@@ -287,4 +284,3 @@ kill $(cat trader.pid)
 - **No Financial Advice:** The authors do not provide investment advice. Use entirely at your own risk.
 
 Licensed under the **MIT License**.
-```
