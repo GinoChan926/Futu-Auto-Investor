@@ -168,7 +168,7 @@ class AdvancedStrategy:
                 "turnover": 0, "vol_ratio": 0, "spread_pct": 0,
             }
 
-        latest = df.iloc[-1]
+        latest = df.iloc[-2] if len(df) >= 2 else df.iloc[-1]
         volume = float(latest.get('Volume', 0))
         close = float(latest.get('Close', 0))
         turnover = volume * close

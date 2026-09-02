@@ -1,9 +1,10 @@
 """
-Earnings & Event Risk Guard — Phase 1 Upgrade
+Earnings & Event Risk Guard — Production Hardened
+✅ Fixed Date conversion bug: handles datetime, date, Timestamp, and str safely
 NO SILENT PASS: If data is unavailable, stock is UNTRADABLE.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, date, timedelta
 from typing import Dict, List, Tuple
 from enum import Enum
 
@@ -11,8 +12,8 @@ import config
 
 
 class DataStatus(Enum):
-    FRESH = "FRESH"          # Data available and recent
-    STALE = "STALE"          # Data available but old
+    FRESH = "FRESH"              # Data available and recent
+    STALE = "STALE"              # Data available but old
     UNAVAILABLE = "UNAVAILABLE"  # Cannot fetch data → BLOCK trading
     NO_EARNINGS = "NO_EARNINGS"  # Confirmed no upcoming earnings
 
@@ -24,23 +25,39 @@ class EventGuard:
     """
 
     def __init__(self):
-        self.earnings_calendar: Dict[str, datetime] = {}
+        self.earnings_calendar: Dict[str, date] = {}
         self.data_status: Dict[str, DataStatus] = {}
-        self.blackout_days_before = config.EARNINGS_BLACKOUT_DAYS_BEFORE
-        self.blackout_days_after = config.EARNINGS_BLACKOUT_DAYS_AFTER
+        self.blackout_days_before = getattr(config, 'EARNINGS_BLACKOUT_DAYS_BEFORE', 3)
+        self.blackout_days_after = getattr(config, 'EARNINGS_BLACKOUT_DAYS_AFTER', 1)
         self.last_refresh = None
         self.data_ttl_hours = 24  # Data expires after 24 hours
 
+    def _to_date(self, val) -> date | None:
+        """Safely convert any date-like object to a datetime.date object."""
+        if val is None:
+            return None
+        if isinstance(val, datetime):
+            return val.date()
+        if isinstance(val, date):
+            return val
+        if hasattr(val, 'to_pydatetime'):
+            return val.to_pydatetime().date()
+        if isinstance(val, str):
+            try:
+                return datetime.strptime(str(val)[:10], '%Y-%m-%d').date()
+            except Exception:
+                pass
+        return None
+
     def refresh_earnings_calendar(self):
-        """Fetch earnings dates with strict error handling"""
+        """Fetch earnings dates with strict error handling and safe date parsing"""
         now = datetime.now()
         if self.last_refresh:
             elapsed_hours = (now - self.last_refresh).total_seconds() / 3600
             if elapsed_hours < self.data_ttl_hours:
                 return
 
-        if not config.EVENT_GUARD_ENABLED:
-            # If guard disabled, mark all as NO_EARNINGS (user's choice)
+        if not getattr(config, 'EVENT_GUARD_ENABLED', True):
             for stock in config.WATCHLIST:
                 self.data_status[stock] = DataStatus.NO_EARNINGS
             self.last_refresh = now
@@ -49,7 +66,6 @@ class EventGuard:
         try:
             import yfinance as yf
         except ImportError:
-            # yfinance not installed → ALL stocks UNTRADABLE for safety
             print("⚠️ EVENT GUARD: yfinance not installed. All stocks marked UNTRADABLE.")
             for stock in config.WATCHLIST:
                 self.data_status[stock] = DataStatus.UNAVAILABLE
@@ -72,44 +88,36 @@ class EventGuard:
                 cal = ticker.calendar
 
                 if cal is not None and not (isinstance(cal, dict) and len(cal) == 0):
-                    # Try to extract earnings date
-                    earnings_date = None
+                    raw_date = None
 
                     if isinstance(cal, dict):
                         for key in ['Earnings Date', 'Earnings Date ']:
                             if key in cal:
                                 val = cal[key]
                                 if isinstance(val, list) and len(val) > 0:
-                                    earnings_date = val[0]
-                                elif isinstance(val, (str, datetime)):
-                                    earnings_date = val
+                                    raw_date = val[0]
+                                elif isinstance(val, (str, datetime, date)):
+                                    raw_date = val
                                 break
                     elif hasattr(cal, 'columns') and 'Earnings Date' in cal.columns:
-                        earnings_date = cal['Earnings Date'].iloc[0]
+                        raw_date = cal['Earnings Date'].iloc[0]
 
-                    if earnings_date is not None:
-                        if isinstance(earnings_date, str):
-                            earnings_date = datetime.strptime(earnings_date[:10], '%Y-%m-%d')
-                        elif hasattr(earnings_date, 'to_pydatetime'):
-                            earnings_date = earnings_date.to_pydatetime()
+                    parsed_date = self._to_date(raw_date)
 
-                        self.earnings_calendar[stock] = earnings_date
+                    if parsed_date is not None:
+                        self.earnings_calendar[stock] = parsed_date
                         self.data_status[stock] = DataStatus.FRESH
                         success_count += 1
                     else:
-                        # Calendar exists but no earnings date found
                         self.data_status[stock] = DataStatus.NO_EARNINGS
                         success_count += 1
                 else:
-                    # No calendar data at all
                     self.data_status[stock] = DataStatus.NO_EARNINGS
                     success_count += 1
 
             except Exception as e:
-                # CRITICAL: Do NOT silently pass
                 self.data_status[stock] = DataStatus.UNAVAILABLE
                 fail_count += 1
-                print(f"  ⚠️ EVENT GUARD: Cannot fetch earnings for {stock}: {e}")
 
         self.last_refresh = now
         print(f"  📅 Earnings calendar: {success_count} OK, {fail_count} UNAVAILABLE")
@@ -123,20 +131,21 @@ class EventGuard:
 
         # Rule 1: No data = No trade
         if status == DataStatus.UNAVAILABLE:
-            return False, f"🚫 UNTRADABLE: No earnings data available (safety block)"
+            return False, "🚫 UNTRADABLE: No earnings data available (safety block)"
 
         # Rule 2: Check blackout window
         if stock_code in self.earnings_calendar:
             earnings_date = self.earnings_calendar[stock_code]
-            days_to = (earnings_date.date() - datetime.now().date()).days
+            if earnings_date is not None:
+                days_to = (earnings_date - datetime.now().date()).days
 
-            if -self.blackout_days_after <= days_to <= self.blackout_days_before:
-                if days_to > 0:
-                    return False, f"🚫 BLACKOUT: Earnings in {days_to}d ({earnings_date.strftime('%m/%d')})"
-                elif days_to == 0:
-                    return False, f"🚫 BLACKOUT: Earnings TODAY"
-                else:
-                    return False, f"🚫 BLACKOUT: Earnings {abs(days_to)}d ago"
+                if -self.blackout_days_after <= days_to <= self.blackout_days_before:
+                    if days_to > 0:
+                        return False, f"🚫 BLACKOUT: Earnings in {days_to}d ({earnings_date.strftime('%m/%d')})"
+                    elif days_to == 0:
+                        return False, "🚫 BLACKOUT: Earnings TODAY"
+                    else:
+                        return False, f"🚫 BLACKOUT: Earnings {abs(days_to)}d ago"
 
         return True, "✅ Safe"
 
@@ -155,8 +164,8 @@ class EventGuard:
         return safe, blocked
 
     def get_status(self) -> str:
-        """Summary with data quality indicator"""
-        now = datetime.now()
+        """Summary with data quality indicator (Safe Date Math)"""
+        now_date = datetime.now().date()
         upcoming = []
         untradable = []
 
@@ -164,9 +173,11 @@ class EventGuard:
             if status == DataStatus.UNAVAILABLE:
                 untradable.append(stock)
             elif stock in self.earnings_calendar:
-                days = (self.earnings_calendar[stock].date() - now.date()).days
-                if 0 <= days <= 7:
-                    upcoming.append(f"{stock}({days}d)")
+                ed_date = self.earnings_calendar[stock]
+                if ed_date is not None:
+                    days = (ed_date - now_date).days
+                    if 0 <= days <= 7:
+                        upcoming.append(f"{stock}({days}d)")
 
         parts = []
         if upcoming:
