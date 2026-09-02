@@ -17,6 +17,7 @@ import numpy as np
 from datetime import datetime
 from enum import Enum
 import config
+from utils import to_yahoo_symbol
 
 try:
     import yfinance as yf
@@ -123,7 +124,18 @@ class ProfessionalStrategy:
         50 = 中性，>70 = 買入，<30 = 賣出
         """
         if df.empty or len(df) < 60:
-            return {'score': 50, 'signal': ProSignal.HOLD, 'reasons': ['數據不足']}
+            return {
+                'score': 50,
+                'signal': ProSignal.HOLD,
+                'reasons': ['數據不足'],
+                'price': 0.0,
+                'atr': 0.0,
+                'rsi': 50.0,
+                'adx': 0.0,
+                'volume_ratio': 1.0,
+                'price_above_ema': False,
+                'trend_strength': 'neutral',
+            }
 
         latest = df.iloc[-1]
         prev = df.iloc[-2]
@@ -254,15 +266,88 @@ class ProfessionalStrategy:
         else:
             signal = ProSignal.STRONG_SELL
 
-        return {
+        price_above_ema = latest['Close'] > latest['EMA_mid']
+        trend_strength = 'bullish' if latest['ADX'] > config.MIN_TRUSTED_TREND and latest['plus_DI'] > latest['minus_DI'] else 'bearish' if latest['ADX'] > config.MIN_TRUSTED_TREND and latest['plus_DI'] < latest['minus_DI'] else 'neutral'
+
+        result = {
             'score': round(total_score, 1),
             'signal': signal,
             'scores': scores,
             'reasons': reasons,
-            'price': latest['Close'],
-            'atr': latest['ATR'],
-            'rsi': rsi,
-            'adx': adx,
+            'price': float(latest['Close']),
+            'atr': float(latest['ATR']),
+            'rsi': float(rsi),
+            'adx': float(adx),
+            'volume_ratio': float(latest['Vol_ratio']),
+            'price_above_ema': price_above_ema,
+            'trend_strength': trend_strength,
+        }
+        result.update(self.evaluate_trade_decision(result))
+        return result
+
+    def evaluate_trade_decision(self, result: dict) -> dict:
+        """Professional entry/exit gate with multi-confirmation logic."""
+        score = float(result.get('score', 50))
+        signal = result.get('signal', ProSignal.HOLD)
+        price = float(result.get('price', 0))
+        rsi = float(result.get('rsi', 50))
+        adx = float(result.get('adx', 0))
+        volume_ratio = float(result.get('volume_ratio', 1.0))
+        price_above_ema = bool(result.get('price_above_ema', False))
+
+        bullish_confirmations = 0
+        bearish_confirmations = 0
+
+        if price_above_ema:
+            bullish_confirmations += 1
+        if adx >= config.MIN_TRUSTED_TREND:
+            bullish_confirmations += 1
+        if volume_ratio >= config.MIN_VOLUME_RATIO:
+            bullish_confirmations += 1
+        if 40 <= rsi <= 70:
+            bullish_confirmations += 1
+        if price <= 0:
+            bullish_confirmations = 0
+
+        if not price_above_ema:
+            bearish_confirmations += 1
+        if adx >= config.MIN_TRUSTED_TREND:
+            bearish_confirmations += 1
+        if volume_ratio < 1.0:
+            bearish_confirmations += 1
+        if rsi >= 70:
+            bearish_confirmations += 1
+
+        buy_ready = (
+            score >= config.ENTRY_CONFIRMATION_SCORE and
+            signal in [ProSignal.BUY, ProSignal.STRONG_BUY] and
+            bullish_confirmations >= 3 and
+            price_above_ema
+        )
+
+        sell_ready = (
+            score <= config.EXIT_CONFIRMATION_SCORE or
+            signal in [ProSignal.SELL, ProSignal.STRONG_SELL] and
+            bearish_confirmations >= 3
+        )
+
+        if buy_ready:
+            action = "BUY"
+            confidence = min(99, int((score - 70) * 2 + bullish_confirmations * 8))
+        elif sell_ready:
+            action = "SELL"
+            confidence = min(99, int((35 - score) * 2 + bearish_confirmations * 8))
+        else:
+            action = "HOLD"
+            confidence = 50
+
+        return {
+            'action': action,
+            'entry_ready': buy_ready,
+            'exit_ready': sell_ready,
+            'confidence': max(0, min(100, confidence)),
+            'bullish_confirmations': bullish_confirmations,
+            'bearish_confirmations': bearish_confirmations,
         }
 
     # ------------------------------------------------------------------
@@ -270,7 +355,7 @@ class ProfessionalStrategy:
     # ------------------------------------------------------------------
     def analyze(self, symbol: str) -> dict:
         """分析單隻股票，返回專業評分"""
-        clean = symbol.replace("US.", "").replace("HK.", "")
+        clean = to_yahoo_symbol(symbol)
 
         if yf is None:
             return {'score': 50, 'signal': ProSignal.HOLD, 'reasons': ['yfinance 未安裝']}

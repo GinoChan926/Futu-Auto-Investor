@@ -3,6 +3,13 @@
 import pandas as pd
 from datetime import datetime, timedelta
 import config
+from utils import to_yahoo_symbol
+
+try:
+    from futu import OpenQuoteContext, SecurityFirm, RET_OK, OptionType
+    FUTU_AVAILABLE = True
+except ImportError:
+    FUTU_AVAILABLE = False
 
 try:
     import yfinance as yf
@@ -21,9 +28,52 @@ class OptionsDataFetcher:
     def close(self):
         pass
 
+    def normalize_symbol(self, ticker_symbol: str) -> str:
+        symbol = str(ticker_symbol or '').strip().upper()
+        if not symbol:
+            return ''
+        if '.' in symbol:
+            return symbol
+        return f"US.{symbol}"
+
+    def get_option_chain_futu(self, ticker_symbol: str) -> pd.DataFrame:
+        """Use Futu OpenD's native option chain when available so order codes match broker IDs."""
+        if not FUTU_AVAILABLE:
+            print("❌ Futu API not installed. Install via pip install -r requirements.txt")
+            return pd.DataFrame()
+
+        symbol = self.normalize_symbol(ticker_symbol)
+        try:
+            quote_ctx = OpenQuoteContext(
+                host=config.OPEND_HOST,
+                port=config.OPEND_PORT,
+                security_firm=SecurityFirm.FUTUSECURITIES,
+            )
+            ret, data = quote_ctx.get_option_chain(code=symbol)
+            quote_ctx.close()
+            if ret != RET_OK or data.empty:
+                print(f"⚠️ Futu option chain unavailable for {symbol}: {data}")
+                return pd.DataFrame()
+
+            data = data.copy()
+            if 'code' in data.columns:
+                data['contractSymbol'] = data['code'].astype(str)
+            if 'strike_price' in data.columns:
+                data['strike'] = data['strike_price']
+            if 'strike_time' in data.columns:
+                data['expiry'] = data['strike_time']
+            return data
+        except Exception as e:
+            print(f"⚠️ Unable to fetch Futu option chain for {symbol}: {e}")
+            return pd.DataFrame()
+
     def get_option_chain_free(self, ticker_symbol: str) -> pd.DataFrame:
         """使用 Yahoo Finance 免費獲取美股期權鏈"""
-        symbol = ticker_symbol.replace("US.", "").replace("HK.", "")
+        if not YFINANCE_AVAILABLE:
+            print("❌ Yahoo Finance not installed. Run: pip install -r requirements.txt")
+            return pd.DataFrame()
+
+        symbol = to_yahoo_symbol(ticker_symbol)
 
         print(f"🌐 正在透過 Yahoo Finance 免費獲取 {symbol} 的期權數據...")
         ticker = yf.Ticker(symbol)
@@ -99,7 +149,7 @@ class OptionsDataFetcher:
             return
 
         # 嘗試獲取正股現價
-        symbol = underlying.replace("US.", "").replace("HK.", "")
+        symbol = to_yahoo_symbol(underlying)
         current_price = 0
         try:
             import yfinance as yf
