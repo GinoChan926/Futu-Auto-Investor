@@ -1,0 +1,11 @@
+[project]
+name = "futu-auto-investor"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.13"
+dependencies = [
+    "futu-api>=10.10.7008",
+    "pytz>=2026.3.post1",
+    "requests>=2.34.2",
+    "yfinance>=1.6.0",
+]
