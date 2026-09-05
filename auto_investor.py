@@ -57,6 +57,9 @@ class AutoInvestor:
         self.risk_manager = RiskManager(self.trader, self.alert, self.perf)
         self.optimizer = StrategyOptimizer(self.market_data)
         self.monte_carlo = MonteCarloEngine()
+        self.entry_strategies_file = "position_strategies.json"
+        self.entry_strategies = self._load_saved_strategies()
+        self.risk_manager.position_strategies = self.entry_strategies
 
         self.last_trade_time = {}
         self.scan_count = 0
@@ -137,6 +140,32 @@ class AutoInvestor:
             else:
                 print("📭 No open positions")
             print("=" * 110)
+
+    def _load_saved_strategies(self) -> dict:
+        """從硬碟讀取持倉策略，防止重啟後失憶"""
+        import json, os
+        if os.path.exists(self.entry_strategies_file):
+            try:
+                with open(self.entry_strategies_file, 'r') as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        # 如果係首次運行，將你現有的 4 隻舊車股預設還原為 CONTRARIAN
+        return {
+            "HK.01211": "CONTRARIAN",
+            "HK.00175": "CONTRARIAN",
+            "HK.02333": "CONTRARIAN",
+            "HK.02015": "CONTRARIAN",
+        }
+
+    def _save_strategies(self):
+        """將最新持倉策略持久化儲存到硬碟"""
+        import json
+        try:
+            with open(self.entry_strategies_file, 'w') as f:
+                json.dump(self.entry_strategies, f, indent=2)
+        except Exception:
+            pass
 
     def can_trade_stock(self, stock_code: str) -> bool:
         if stock_code not in self.last_trade_time:
@@ -221,6 +250,7 @@ class AutoInvestor:
                 self.risk_manager.register_trade()
                 self.entry_strategies[stock] = opp['strategy']
                 self.risk_manager.position_strategies[stock] = opp['strategy']
+                self._save_strategies()
                 self.perf.record_trade(stock, 'BUY', opp['price'], qty, 0, opp['strategy'])
 
                 if self.alert:
@@ -455,6 +485,7 @@ class AutoInvestor:
                             self.trailing_highs.pop(stock, None)
                             self.entry_strategies.pop(stock, None)
                             self.risk_manager.position_strategies.pop(stock, None)
+                            self._save_strategies()
 
                             if self.alert:
                                 self.alert.alert_trade(stock, 'MANUAL_SELL', qty, price, "MANUAL")
