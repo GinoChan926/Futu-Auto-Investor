@@ -1,0 +1,1082 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Futu auto options day-trading bot — opening-range breakout on 1-min candles.
+
+Data design:
+  * All SIGNALS + most EXIT rules run on the underlying STOCK 1-min bars
+    (Futu — free).
+  * Option codes + real-time bid/ask come from Futu's own chain
+    (option_data_source="futu"; OPRA LV1 pack). Codes are emitted in Futu's
+    dialect (US.NVDA261111P170000); padded OCC input is converted
+    automatically. yfinance remains an offline fallback for menus.
+  * ENTRIES: priced LIMIT (mid +3%, capped at the ask, tick-rounded) with
+    MARKET fallback when there are no quotes or the limit doesn't fill.
+    投入金額 (--budget, USD per symbol) converts to a contract count at the
+    entry ask; 0 = fixed cfg.contracts.
+  * TAKE-PROFIT: resting SELL limit at fill × (1 + tp_pct). Choose the
+    percentage at launch with --tp (0.18 / 0.28 / ... / 0.98); changing it
+    mid-trade arrives with the GUI phase.
+  * EXITS (any one): TP limit · 2 bearish closes < 9EMA · 1 < 21EMA ·
+    2 < 50MA · 1 < 100MA · 2 closes beyond the opening range · stock
+    TOUCHING ±0.4R from its price at the option buy (touch-based, polled)
+    · hard flat ALL at 12:00 ET at market.
+  * Entries only 09:30–10:30 ET; exits + EOD flat always manage open positions.
+
+pip install futu-api pandas yfinance
+Requires: FutuOpenD running & logged in (default 127.0.0.1:11111).
+!!! Start with trd_env=TrdEnv.SIMULATE and dry_run=True. Educational example,
+NOT financial advice. Options day trading can lose money extremely fast. !!!
+"""
+import logging
+import time
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Optional
+
+import pandas as pd
+
+from futu import (
+    OpenQuoteContext, OpenSecTradeContext, RET_OK,
+    KLType, AuType, TrdEnv, TrdSide, OrderType, OrderStatus,
+    ModifyOrderOp, TrdMarket,
+)
+
+try:
+    from zoneinfo import ZoneInfo
+    TZ_NY = ZoneInfo("America/New_York")
+except ImportError:
+    from pytz import timezone as _tz
+    TZ_NY = _tz("America/New_York")
+
+try:
+    import yfinance as yf
+except ImportError:
+    yf = None
+
+COLS = ["time_key", "open", "high", "low", "close", "volume"]
+LONG, SHORT = "LONG", "SHORT"
+
+
+def _same(a, b) -> bool:
+    """Compare enum-or-string values leniently (futu versions differ)."""
+    return a == b or str(a).split(".")[-1].upper() == str(b).split(".")[-1].upper()
+
+
+def _tick_round(px: float) -> float:
+    """US option price tick: $0.01 below $3, $0.05 at/above $3."""
+    tick = 0.05 if px >= 3.0 else 0.01
+    return round(round(px / tick) * tick, 2)
+
+
+@dataclass
+class Config:
+    # --- connection / account ---
+    host: str = "127.0.0.1"
+    port: int = 11111
+    trd_env: object = TrdEnv.SIMULATE          # TrdEnv.REAL for live money (careful!)
+    acc_id: Optional[int] = None               # None = auto-pick first matching account
+    unlock_password: Optional[str] = None      # only needed for some real accounts
+    dry_run: bool = True                       # True = log signals only, NO orders
+
+    # --- universe ---
+    symbols: tuple = ("AAPL", "TSLA", "NVDA")
+
+    # --- strategy ---
+    opening_minutes: int = 5                   # 5 / 7 / 10
+    trigger_frac: float = 0.10                 # trigger at H + 0.1R
+    abort_frac: float = 0.50                   # abandon if beyond H + 0.5R
+    tp_pct: float = 0.18                       # TP on fill price; --tp overrides (0.18/0.28/.../0.98)
+    underlying_exit_r: float = 0.4             # exit when stock TOUCHES ±0.4R vs price at option buy (0 = off)
+    buy_rule_breakout: bool = True             # entry rule 1: breakout confirm + trigger candle
+    buy_rule_ma: bool = True                   # entry rule 2: close above/below ALL six MAs
+    ema_fast: int = 9
+    ema_mid: int = 21
+    ema_slow: int = 200
+    ma1: int = 50
+    ma2: int = 100
+    ma3: int = 250
+
+    # --- option leg ---
+    contracts: int = 1                         # used when budget_per_symbol == 0
+    budget_per_symbol: float = 0.0             # 投入金額 per symbol (USD); 0 = fixed contracts
+    option_data_source: str = "futu"           # "futu" (owned LV1) or "yfinance" (offline fallback)
+    expiry_pick: object = 0                    # 0 = nearest listed (0DTE), 1 = next, ... or "YYYY-MM-DD"
+    strike_offset: int = 0                     # 0 = ATM, +N = Nth OTM, -N = Nth ITM (mirrored per side)
+    option_code: Optional[str] = None          # manual override: trade EXACTLY this contract
+    only_side: str = "BOTH"                    # "CALL" / "PUT" / "BOTH"
+    max_order_wait_sec: int = 90
+    dry_run_fill_price: float = 1.0            # notional premium for dry-run accounting only
+    max_premium: float = 0.0                   # 0 = off; e.g. 3.0 = reverse instantly if filled above $3.00
+    strike_target: Optional[float] = None      # exact strike; side still auto (signal-decided). None = ATM+offset
+
+    # --- runtime ---
+    poll_sec: int = 10
+    live_window_min: int = 5                   # entries only on fresh candles
+    allow_reentry: bool = False                # re-trade same symbol after an exit
+    entry_cutoff_hhmm: str = "10:30"           # no NEW entries after this (first hour only)
+    eod_flat_hhmm: str = "12:00"               # hard flat at market, conditions or not
+    session_end: str = "12:05"                 # nothing left to do after the flat
+    heartbeat_min: int = 5                     # status line every N min (0 = off)
+
+
+# --------------------------------------------------------------------------- #
+#  Data helpers (stock bars — all signals live here)                           #
+# --------------------------------------------------------------------------- #
+def fetch_history(qc, code, start, end, ktype=KLType.K_1M) -> pd.DataFrame:
+    kwargs = dict(code=code, start=start, end=end, ktype=ktype,
+                  autype=AuType.QFQ, max_count=1000)
+    try:
+        res = qc.request_history_kline(extended_time=False, **kwargs)
+    except TypeError:                                   # older futu-api
+        res = qc.request_history_kline(**kwargs)
+    ret, data = (res[0], res[1]) if len(res) >= 2 else (res[0], None)
+    if ret != RET_OK:
+        raise RuntimeError(f"request_history_kline failed: {data}")
+    if data is None or not len(data):
+        return pd.DataFrame(columns=COLS)
+    df = data.copy()
+    df["time_key"] = pd.to_datetime(df["time_key"])
+    # Futu stamps 1-min bars with their CLOSE time (session = 09:31..16:00).
+    # Relabel to OPEN time (09:30..15:59), guarded so a future OpenD change
+    # back to open-stamps cannot cause a double shift.
+    first = df["time_key"].iloc[0]
+    if (first.hour, first.minute) == (9, 31):
+        df["time_key"] = df["time_key"] - pd.Timedelta(minutes=1)
+    for c in ("open", "high", "low", "close", "volume"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df[COLS].dropna().sort_values("time_key").reset_index(drop=True)
+
+
+def load_warmup(qc, code, now_et, days=3) -> pd.DataFrame:
+    """Previous trading days, day by day (each request < 1000 bars)."""
+    frames, d = [], now_et.date() - timedelta(days=1)
+    while len(frames) < days:
+        if d.weekday() < 5:
+            df = fetch_history(qc, code, d.isoformat(), d.isoformat())
+            if len(df):
+                frames.append(df)
+            time.sleep(0.3)
+        d -= timedelta(days=1)
+    if not frames:
+        return pd.DataFrame(columns=COLS)
+    warm = (pd.concat(frames).drop_duplicates("time_key")
+            .sort_values("time_key").reset_index(drop=True))
+    if len(warm) < 260:
+        logging.getLogger(code).warning(
+            "warm-up only %d bars — 250MA/200EMA may be NaN for a while", len(warm))
+    return warm
+
+
+def add_indicators(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+    out = df.copy()
+    c = out["close"]
+    out["ema9"]   = c.ewm(span=cfg.ema_fast, adjust=False).mean()
+    out["ema21"]  = c.ewm(span=cfg.ema_mid,  adjust=False).mean()
+    out["ema200"] = c.ewm(span=cfg.ema_slow, adjust=False).mean()
+    out["ma50"]   = c.rolling(cfg.ma1).mean()
+    out["ma100"]  = c.rolling(cfg.ma2).mean()
+    out["ma250"]  = c.rolling(cfg.ma3).mean()
+    return out
+
+
+# --------------------------------------------------------------------------- #
+#  Offline option menu via yfinance (fallback — Futu chain is primary now)     #
+# --------------------------------------------------------------------------- #
+class YOptionData:
+    """Expiries / strikes / contract symbols from Yahoo Finance.
+    Used only when option_data_source='yfinance'. Codes are converted from
+    OCC to Futu's dialect at order time by _manual_option_code."""
+
+    def __init__(self, cfg: Config):
+        if yf is None:
+            raise RuntimeError("option_data_source='yfinance' requires yfinance — "
+                               "run: uv add yfinance")
+        self.cfg = cfg
+        self.log = logging.getLogger("optdata")
+        self._chain = {}
+
+    @staticmethod
+    def _t(stock_code):
+        return yf.Ticker(stock_code.split(".", 1)[1])
+
+    def expiries(self, stock_code):
+        today = datetime.now(TZ_NY).strftime("%Y-%m-%d")
+        return sorted(e for e in self._t(stock_code).options if e >= today)
+
+    def _side_df(self, stock_code, expiry, direction):
+        key = (stock_code, expiry)
+        if key not in self._chain:
+            ch = self._t(stock_code).option_chain(expiry)
+            self._chain[key] = (ch.calls, ch.puts)
+        return self._chain[key][0 if direction == LONG else 1]
+
+    def pick(self, stock_code, direction, spot):
+        cfg, want = self.cfg, ("CALL" if direction == LONG else "PUT")
+        exps = self.expiries(stock_code)
+        if not exps:
+            raise RuntimeError(f"no yfinance expiries for {stock_code}")
+        ep = cfg.expiry_pick
+        if isinstance(ep, str) and len(ep) == 10:            # exact date
+            if ep not in exps:
+                raise RuntimeError(f"expiry {ep} unavailable; listed: {exps[:8]}")
+            expiry = ep
+        else:                                                # index into the menu
+            expiry = exps[min(int(ep), len(exps) - 1)]
+        df = (self._side_df(stock_code, expiry, direction)
+              .dropna(subset=["strike"]).sort_values("strike").reset_index(drop=True))
+        if not len(df):
+            raise RuntimeError(f"no {want} strikes for {stock_code} {expiry}")
+        atm = int((df["strike"] - spot).abs().argmin())
+        k = int(cfg.strike_offset) * (1 if direction == LONG else -1)
+        sel = min(max(atm + k, 0), len(df) - 1)
+        if sel != atm + k:
+            self.log.warning("strike offset clamped at edge of chain")
+        row = df.iloc[sel]
+        code = "US." + str(row["contractSymbol"]).upper()
+        self.log.info("option pick: %s | %s %s K=%s (spot %.2f, offset %+d)",
+                      code, expiry, want, row["strike"], spot, cfg.strike_offset)
+        return code
+
+
+# --------------------------------------------------------------------------- #
+#  Trading wrapper                                                             #
+# --------------------------------------------------------------------------- #
+class Trader:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.log = logging.getLogger("trader")
+        self.qc = OpenQuoteContext(cfg.host, cfg.port)
+        self.tc = self._open_trade_ctx()
+        if cfg.unlock_password:
+            try:
+                self.tc.unlock_trade(cfg.unlock_password)
+                self.log.info("trade unlocked")
+            except Exception as e:
+                self.log.warning("unlock_trade failed: %s", e)
+        self.acc_id = cfg.acc_id or self._resolve_acc_id()
+        self.yod = None                                     # lazy: only if used
+        self._fake, self._dry_qty = {}, {}
+        if cfg.trd_env == TrdEnv.REAL:
+            self.log.warning("*** REAL-MONEY MODE — triple-check everything! ***")
+        if cfg.dry_run:
+            self.log.info("DRY-RUN: no orders will be sent")
+
+    def _open_trade_ctx(self):
+        last_err = None
+        for kwargs in ({"filter_trdmarket": TrdMarket.US}, {}):
+            try:
+                return OpenSecTradeContext(host=self.cfg.host, port=self.cfg.port, **kwargs)
+            except TypeError as e:
+                last_err = e
+        raise RuntimeError(f"cannot create OpenSecTradeContext: {last_err}")
+
+    def _resolve_acc_id(self):
+        try:
+            ret, acc = self.tc.get_acc_list()
+        except Exception:
+            return 0
+        if ret != RET_OK or acc is None or not len(acc):
+            return 0
+        for _, row in acc.iterrows():
+            if _same(row["trd_env"], self.cfg.trd_env):
+                self.log.info("using account acc_id=%s env=%s", row["acc_id"], row["trd_env"])
+                return int(row["acc_id"])
+        return int(acc.iloc[0]["acc_id"])
+
+    def _akk(self):
+        return {"acc_id": self.acc_id} if self.acc_id else {}
+
+    def _yod(self):
+        if self.yod is None:
+            self.yod = YOptionData(self.cfg)
+        return self.yod
+
+    def snapshot(self, code):
+        """One-row real-time quote (stocks free; options need OPRA LV1)."""
+        ret, df = self.qc.get_market_snapshot([code])
+        if ret != RET_OK or df is None or not len(df):
+            raise RuntimeError(f"get_market_snapshot failed for {code}: {df}")
+        return df.iloc[0]
+
+    # ---- contract resolution ----
+    def _manual_option_code(self, direction):
+        code = self.cfg.option_code.strip().upper()
+        if not code.startswith("US."):
+            code = "US." + code
+        m = re.match(r"^US\.([A-Z]+)(\d{6})([CP])(\d{8})$", code)  # OCC input
+        if m:
+            code = f"US.{m.group(1)}{m.group(2)}{m.group(3)}{int(m.group(4))}"
+        m = re.search(r"(\d{6})([CP])(\d+)$", code)
+        if not m:
+            raise RuntimeError(f"cannot parse OCC expiry/type from {code}")
+        side = "CALL" if m.group(2) == "C" else "PUT"
+        want = "CALL" if direction == LONG else "PUT"
+        if side != want:
+            raise RuntimeError(f"{code} is a {side} but the signal is {want} — refusing")
+        self.log.info("option (manual): %s", code)
+        return code
+
+    def pick_option(self, stock_code, direction, spot):
+        """Futu-chain picker (OPRA LV1 → real-time codes + bid/ask)."""
+        cfg = self.cfg
+        want = "CALL" if direction == LONG else "PUT"
+
+        # 1) expiry menu
+        ret, exp_df = self.qc.get_option_expiration_date(stock_code)
+        if ret != RET_OK:
+            raise RuntimeError(f"get_option_expiration_date failed: {exp_df}")
+        col = next((c for c in ("strike_time", "expiry_date", "expire_date",
+                                "strike_date") if c in exp_df.columns), None)
+        if col is None:
+            raise RuntimeError(f"unexpected expiry columns: {list(exp_df.columns)}")
+        today = datetime.now(TZ_NY).strftime("%Y-%m-%d")
+        exps = sorted({str(x)[:10] for x in exp_df[col]})
+        exps = [e for e in exps if e >= today]
+        if not exps:
+            raise RuntimeError(f"no expiries >= {today} for {stock_code}")
+        ep = cfg.expiry_pick
+        if isinstance(ep, str) and len(ep) == 10:
+            if ep not in exps:
+                raise RuntimeError(f"expiry {ep} unavailable; listed: {exps[:8]}...")
+            expiry = ep
+        else:
+            expiry = exps[min(int(ep), len(exps) - 1)]
+
+        # 2) chain — build 10.12.7208 filters by start/end, never positionally
+        try:
+            try:
+                from futu import IndexOptionType as _IOT
+            except ImportError:
+                from futu.common.constant import IndexOptionType as _IOT
+            ret, chain = self.qc.get_option_chain(
+                stock_code, index_option_type=_IOT.NONE, start=expiry, end=expiry)
+        except TypeError:  # ancient builds: positional expiry
+            ret, chain = self.qc.get_option_chain(stock_code, expiry, expiry)
+        except Exception:  # any other failure: bare = ALL expiries
+            ret, chain = self.qc.get_option_chain(stock_code)
+        if ret != RET_OK or chain is None or not len(chain):
+            raise RuntimeError(f"get_option_chain failed: {chain}")
+
+        # bare call returns every expiry → keep only the chosen date
+        if "expiry_date" in chain.columns:
+            kept = chain[chain["expiry_date"].astype(str).str[:10] == expiry]
+            if len(kept):
+                chain = kept
+
+        # 3) side filter — tolerate 'CALL'/'QOPTION_CALL'/1/2 encodings
+        def _side(x):
+            s = str(x).upper()
+            if "CALL" in s:
+                return "CALL"
+            if "PUT" in s:
+                return "PUT"
+            return {"1": "CALL", "2": "PUT"}.get(s, s)
+
+        df = chain[chain["option_type"].map(_side) == want] \
+            .sort_values("strike_price").reset_index(drop=True)
+        if not len(df):
+            raise RuntimeError(f"no {want} strikes for {stock_code} {expiry}")
+
+        # 4) strike: exact target if given, else ATM ± offset
+        if cfg.strike_target is not None:
+            sel = int((df["strike_price"] - float(cfg.strike_target)).abs().argmin())
+        else:
+            atm = int((df["strike_price"] - spot).abs().argmin())
+            k = int(cfg.strike_offset) * (1 if direction == LONG else -1)
+            sel = min(max(atm + k, 0), len(df) - 1)
+            if sel != atm + k:
+                self.log.warning("strike offset clamped at edge of chain")
+        row = df.iloc[sel]
+
+        code = str(row["code"])
+        m = re.match(r"^US\.([A-Z]+)(\d{6})([CP])(\d{8})$", code)
+        if m:  # padded OCC leaked in → Futu dialect
+            code = f"US.{m.group(1)}{m.group(2)}{m.group(3)}{int(m.group(4))}"
+
+        self.log.info("option pick: %s | %s %s K=%s (spot %.2f, offset %+d)",
+                      code, expiry, want, row["strike_price"], spot, cfg.strike_offset)
+        return code
+
+    # ---- orders ----
+    def place(self, code, side, qty, price, otype=OrderType.NORMAL, remark="ob-bot"):
+        if self.cfg.dry_run:
+            oid = f"DRY-{time.time()}"
+            self._fake[oid] = price
+            self.log.info("[DRY] %s %s x%s @ %s (%s)", side, code, qty, price, otype)
+            return oid
+        ret, data = self.tc.place_order(price=float(price), qty=int(qty), code=code,
+                                        trd_side=side, order_type=otype,
+                                        trd_env=self.cfg.trd_env, remark=remark,
+                                        **self._akk())
+        if ret != RET_OK:
+            raise RuntimeError(f"place_order failed: {data}")
+        oid = data.iloc[0]["order_id"]
+        self.log.info("order placed: %s %s x%s @ %s id=%s", side, code, qty, price, oid)
+        return oid
+
+    def wait_filled(self, oid, timeout, expect_px=None):
+        if self.cfg.dry_run:
+            time.sleep(0.2)
+            return True, self._fake.get(oid, expect_px)
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            ret, df = self.tc.order_list_query(trd_env=self.cfg.trd_env, **self._akk())
+            if ret == RET_OK and len(df):
+                row = df[df["order_id"] == oid]
+                if len(row):
+                    r = row.iloc[0]
+                    st = r["order_status"]
+                    if _same(st, OrderStatus.FILLED_ALL):
+                        return True, float(r["filled_avg_price"])
+                    if _same(st, OrderStatus.CANCELLED_ALL) or _same(st, OrderStatus.FAILED):
+                        self.log.warning("order %s ended as %s", oid, st)
+                        return False, None
+            time.sleep(2)
+        self.log.warning("order %s not filled within %ss", oid, timeout)
+        return False, None
+
+    def cancel(self, oid):
+        if self.cfg.dry_run or not oid or str(oid).startswith("DRY"):
+            return
+        try:
+            ret, data = self.tc.cancel_order(order_id=oid, trd_env=self.cfg.trd_env,
+                                             **self._akk())
+            if ret != RET_OK:
+                self.log.warning("cancel_order(%s) failed: %s", oid, data)
+        except AttributeError:                                # very old futu-api
+            try:
+                self.tc.modify_order(ModifyOrderOp.CANCEL, oid, 0, 0,
+                                     trd_env=self.cfg.trd_env, **self._akk())
+            except Exception as e:
+                self.log.warning("modify-cancel failed: %s", e)
+        except Exception as e:
+            self.log.warning("cancel error: %s", e)
+
+    def _position_snapshot(self, code):
+        """(qty, avg_cost) from the account; (None, None) if unknown."""
+        if self.cfg.dry_run:
+            q = self._dry_qty.get(code, 0)
+            return q, (self.cfg.dry_run_fill_price if q else None)
+        try:
+            ret, df = self.tc.position_list_query(trd_env=self.cfg.trd_env, **self._akk())
+            if ret == RET_OK and len(df):
+                row = df[df["code"] == code]
+                if len(row):
+                    r = row.iloc[0]
+                    qty = float(r.get("qty", 0) or 0)
+                    avg = float(r.get("avg_price", 0) or 0) or float(r.get("cost_price", 0) or 0)
+                    return qty, (avg or None)
+        except Exception as e:
+            self.log.warning("position query failed: %s", e)
+        return None, None
+
+    def position_qty(self, code):
+        held, _ = self._position_snapshot(code)
+        return held
+
+    # ---- position lifecycle ----
+    def open_position(self, stock_code, direction, spot, R=None, cfg=None):
+        cfg = cfg or self.cfg
+        # 1) resolve the contract
+        if cfg.option_code:
+            opt_code = self._manual_option_code(direction)
+        elif cfg.option_data_source == "yfinance":
+            opt_code = self._yod().pick(stock_code, direction, spot)
+        else:
+            opt_code = self.pick_option(stock_code, direction, spot)
+
+        # 2) option quotes → budget sizing (needs OPRA LV1)
+        n = int(cfg.contracts)
+        bid = ask = 0.0
+        try:
+            s = self.snapshot(opt_code)
+            bid, ask = float(s["bid_price"]), float(s["ask_price"])
+        except Exception as e:
+            self.log.warning("option snapshot failed (%s) — entry falls back to MARKET", e)
+
+        if bid > 0 and ask > 0 and cfg.budget_per_symbol > 0:
+            n = max(1, int(cfg.budget_per_symbol // (ask * 100)))
+            self.log.info("budget %.2f / (%.2f×100) → %d contract(s)",
+                          cfg.budget_per_symbol, ask, n)
+
+        # 3) entry: priced LIMIT when quotes exist, MARKET fallback
+        entry = None
+        if bid > 0 and ask > 0:
+            px = _tick_round(min((bid + ask) / 2 * 1.03, ask))
+            self.log.info("entry LIMIT %.2f x%d (bid %.2f / ask %.2f)", px, n, bid, ask)
+            oid = self.place(opt_code, TrdSide.BUY, n, px, remark="ob-entry")
+            ok, avg = self.wait_filled(oid, cfg.max_order_wait_sec)
+            if ok:
+                entry = round(avg, 2) if (avg and avg > 0) else px
+            else:
+                self.cancel(oid)
+                self.log.warning("limit unfilled → MARKET fallback")
+
+        if entry is None:
+            oid = self.place(opt_code, TrdSide.BUY, n, 0.0,
+                             otype=OrderType.MARKET, remark="ob-entry")
+            ok, avg = self.wait_filled(oid, cfg.max_order_wait_sec)
+            if not ok:
+                self.cancel(oid)
+            if cfg.dry_run:
+                entry = round(cfg.dry_run_fill_price, 2)
+            elif ok and avg and avg > 0:
+                entry = round(avg, 2)
+            else:
+                held, avg_cost = self._position_snapshot(opt_code)
+                if not held:
+                    self.log.warning("entry order %s did not fill — no position", oid)
+                    return None
+                self.log.warning("entry order %s unconfirmed but position exists (qty=%s) "
+                                 "— managing it", oid, held)
+                entry = round(avg_cost or 0.0, 2)
+
+        if cfg.dry_run:
+            self._dry_qty[opt_code] = n
+        if entry <= 0:
+            self.log.error("cannot determine entry price for %s — reversing", opt_code)
+            if cfg.dry_run:
+                self._dry_qty[opt_code] = 0
+            else:
+                self.place(opt_code, TrdSide.SELL, n, 0.0,
+                           otype=OrderType.MARKET, remark="ob-reverse")
+            return None
+
+        # 4) premium sanity guard (market fallback can fill above expectations)
+        if cfg.max_premium and entry > cfg.max_premium:
+            self.log.warning("premium guard: filled %.2f > max %.2f — reversing",
+                             entry, cfg.max_premium)
+            if cfg.dry_run:
+                self._dry_qty[opt_code] = 0
+            else:
+                self.place(opt_code, TrdSide.SELL, n, 0.0,
+                           otype=OrderType.MARKET, remark="ob-guard")
+            return None
+
+        # 5) stock price at the moment of option buy → reference for the 0.4R exit
+        entry_spot = None
+        try:
+            entry_spot = float(self.snapshot(stock_code)["last_price"])
+        except Exception:
+            pass
+        if not entry_spot or entry_spot <= 0:
+            entry_spot = float(spot)
+
+        # 6) resting take-profit limit at fill × (1 + tp_pct)
+        tp = _tick_round(entry * (1 + cfg.tp_pct))
+        tp_oid = self.place(opt_code, TrdSide.SELL, n, tp, remark="ob-takeprofit")
+        self.log.info("OPENED %s %s x%d entry=%s tp=%s spot0=%.2f R=%s",
+                      direction, opt_code, n, entry, tp, entry_spot,
+                      f"{R:.2f}" if R else "n/a")
+        return {"option_code": opt_code, "stock_code": stock_code,
+                "direction": direction, "qty": n,
+                "entry_price": entry, "tp_price": tp, "tp_order_id": tp_oid,
+                "entry_spot": entry_spot, "R": R,
+                "opened_at": datetime.now(TZ_NY)}
+
+    def close_position(self, pos, reason=""):
+        code, qty = pos["option_code"], int(pos["qty"])
+        if pos.get("tp_order_id"):
+            self.cancel(pos["tp_order_id"])                   # remove resting TP first
+        held = self.position_qty(code)
+        if held is not None and held <= 0:
+            self.log.info("%s already flat (take-profit likely hit)", code)
+            self._dry_qty[code] = 0
+            return
+        if self.cfg.dry_run:
+            self._dry_qty[code] = 0
+            self.log.info("[DRY] MARKET close %s x%s (%s)", code, qty, reason)
+            return
+        qty = int(held) if held else qty
+        try:
+            oid = self.place(code, TrdSide.SELL, qty, 0.0,
+                             otype=OrderType.MARKET, remark="ob-exit")
+            ok, _ = self.wait_filled(oid, self.cfg.max_order_wait_sec)
+            if not ok:
+                self.log.critical("close order %s not confirmed for %s — "
+                                  "CHECK THE ACCOUNT MANUALLY", oid, code)
+        except Exception as e:
+            self.log.critical("market close failed (%s) — CLOSE THE POSITION MANUALLY", e)
+
+    def close(self):
+        for ctx in (self.tc, self.qc):
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
+
+# --------------------------------------------------------------------------- #
+#  Per-symbol strategy engine                                                  #
+# --------------------------------------------------------------------------- #
+class SymbolEngine:
+    def __init__(self, cfg: Config, trader: Trader, symbol: str):
+        self.cfg, self.trader = cfg, trader
+        self.symbol, self.code = symbol, f"US.{symbol}"
+        self.log = logging.getLogger(symbol)
+        self.warmup = None
+        self.H = self.L = self.R = None
+        self.range_end = None
+        self.confirm_dir, self.confirm_time = None, None
+        self.cnt_9 = self.cnt_rng = self.cnt_50 = 0
+        self.position = None
+        self.state = "SCANNING"          # SCANNING / LONG / SHORT / DONE
+        self.last_bar = pd.Timestamp.min
+        self._empty_polls = 0
+        self.last_close = None
+        self.disabled_reason = None
+        self._range_bars = 0
+        self.gui_rules = {}
+        self.traded_today = False   # one trade per symbol per day
+
+    def _ensure_warmup(self, now_et):
+        if self.warmup is None:
+            self.warmup = load_warmup(self.trader.qc, self.code, now_et, days=3)
+            self.log.info("warm-up loaded: %d bars", len(self.warmup))
+
+    def poll(self, now_et):
+        if self.state == "DONE" and self.position is None:
+            return
+        self._ensure_warmup(now_et)
+        if self.position is not None:
+            tp_oid = self.position.get("tp_order_id")
+            if tp_oid and not self._rule("tp"):
+                self.trader.cancel(tp_oid)
+                self.position["tp_order_id"] = None
+                self.log.info("TP rule OFF — resting TP cancelled")
+            elif not tp_oid and self._rule("tp") and self.position.get("tp_price"):
+                oid = self.trader.place(self.position["option_code"], TrdSide.SELL,
+                                        int(self.position["qty"]),
+                                        self.position["tp_price"], remark="ob-takeprofit")
+                self.position["tp_order_id"] = oid
+                self.log.info("TP rule ON — TP %.2f re-armed", self.position["tp_price"])
+        today = now_et.strftime("%Y-%m-%d")
+        try:
+            df_today = fetch_history(self.trader.qc, self.code, today, today)
+        except Exception as e:
+            self.log.warning("kline fetch failed: %s", e)
+            return
+        if not len(df_today):
+            self._empty_polls += 1
+            if self._empty_polls == 1 or self._empty_polls % 30 == 0:
+                self.log.warning("today's 1-min bars still empty (poll #%d) — "
+                                 "pre-open, or OpenD not serving intraday history",
+                                 self._empty_polls)
+            return
+        self._empty_polls = 0
+        full = (pd.concat([self.warmup, df_today]).drop_duplicates("time_key")
+                .sort_values("time_key").reset_index(drop=True))
+        ind = add_indicators(full, self.cfg)
+
+        open_dt = now_et.replace(hour=9, minute=30, second=0, microsecond=0).replace(tzinfo=None)
+        close_dt = now_et.replace(hour=16, minute=0, second=0, microsecond=0).replace(tzinfo=None)
+        self.range_end = open_dt + timedelta(minutes=self.cfg.opening_minutes)
+        sess = ind[(ind["time_key"] >= open_dt) & (ind["time_key"] < close_dt)].reset_index(drop=True)
+        if not len(sess):
+            return
+        self.last_close = round(float(sess["close"].iloc[-1]), 2)
+
+        if self.H is None:
+            rng = sess[sess["time_key"] < self.range_end]
+            if len(rng) >= self.cfg.opening_minutes:
+                self.H = float(rng["high"].max())
+                self.L = float(rng["low"].min())
+                self.R = self.H - self.L
+                self._range_bars = self.cfg.opening_minutes
+                if self.R <= 0:
+                    return self.disable("zero opening range")
+                self.log.info("opening range (%dmin): H=%.2f L=%.2f R=%.2f",
+                              self.cfg.opening_minutes, self.H, self.L, self.R)
+            else:
+                self._range_bars = len(rng)
+                return
+
+        cutoff = now_et.replace(second=0, microsecond=0).replace(tzinfo=None)
+        fresh = sess[(sess["time_key"] < cutoff) & (sess["time_key"] > self.last_bar)]
+        for bar in fresh.itertuples(index=False):
+            self.last_bar = bar.time_key
+            try:
+                self.on_bar(bar, now_et)
+            except Exception:
+                self.log.exception("bar handling error at %s", bar.time_key)
+        # touch-based 0.4R exit — poll level, independent of candle closes
+        if self.position is not None:
+            try:
+                self._check_underlying_touch(sess)
+            except Exception:
+                self.log.exception("underlying-touch check error")
+        # first hour only — after this, manage open positions only, never enter
+        ch, cm = map(int, self.cfg.entry_cutoff_hhmm.split(":"))
+        if self.state == "SCANNING" and \
+           now_et >= now_et.replace(hour=ch, minute=cm, second=0, microsecond=0):
+            return self.disable(f"past entry cutoff {self.cfg.entry_cutoff_hhmm}")
+
+    # ------------------------------ state machine ------------------------------ #
+    def on_bar(self, bar, now_et):
+        t = bar.time_key
+        if self.position is not None:
+            return self.check_exit(bar)
+        if self.state != "SCANNING" or self.H is None or t < self.range_end:
+            return
+
+        is_live = (now_et - t.tz_localize(TZ_NY)).total_seconds() <= self.cfg.live_window_min * 60
+        o, h, l, c = bar.open, bar.high, bar.low, bar.close
+        H, L, R = self.H, self.L, self.R
+
+        # A) breakout rule: confirmation (an EARLIER candle) + trigger candle.
+        #    Intervening candles do NOT reset the setup (sticky confirmation).
+        if is_live and self.cfg.buy_rule_breakout and \
+                self.confirm_dir and t > self.confirm_time:
+            if self.confirm_dir == LONG:
+                if c > o and h > H + self.cfg.trigger_frac * R and c >= (h + l) / 2:
+                    if h > H + self.cfg.abort_frac * R:
+                        return self.disable(f"trigger over-extended: high {h} > H+0.5R")
+                    if not self.cfg.buy_rule_ma or self._trend_ok(bar, LONG):
+                        return self._enter(LONG, bar)
+            else:
+                if c < o and l < L - self.cfg.trigger_frac * R and c <= (h + l) / 2:
+                    if l < L - self.cfg.abort_frac * R:
+                        return self.disable(f"trigger over-extended: low {l} < L-0.5R")
+                    if not self.cfg.buy_rule_ma or self._trend_ok(bar, SHORT):
+                        return self._enter(SHORT, bar)
+
+        # B) trend rule alone (only when the breakout rule is unticked)
+        if is_live and not self.cfg.buy_rule_breakout and self.cfg.buy_rule_ma:
+            if self._trend_ok(bar, LONG, quiet=True):
+                return self._enter(LONG, bar)
+            if self._trend_ok(bar, SHORT, quiet=True):
+                return self._enter(SHORT, bar)
+
+        # C) confirmation maintenance — STICKY: a close back between L and H
+        #    does NOT cancel an armed setup (white→black→white still triggers).
+        self._update_confirmation(bar)
+
+    def _update_confirmation(self, bar):
+        c, H, L, R = bar.close, self.H, self.L, self.R
+        if c > H:
+            if c > H + self.cfg.abort_frac * R:
+                return self.disable(f"upside breakout ran away: close {c} > H+0.5R")
+            self.confirm_dir, self.confirm_time = LONG, bar.time_key
+        elif c < L:
+            if c < L - self.cfg.abort_frac * R:
+                return self.disable(f"downside breakout ran away: close {c} < L-0.5R")
+            self.confirm_dir, self.confirm_time = SHORT, bar.time_key
+
+    def _trend_ok(self, bar, direction, quiet=False):
+        pairs = [("9EMA", bar.ema9), ("21EMA", bar.ema21), ("200EMA", bar.ema200),
+                 ("50MA", bar.ma50), ("100MA", bar.ma100), ("250MA", bar.ma250)]
+        if any(pd.isna(v) for _, v in pairs):
+            if not quiet:
+                self.log.info("indicators not ready (NaN) — skip")
+            return False
+        ok = all(bar.close > v for _, v in pairs) if direction == LONG \
+            else all(bar.close < v for _, v in pairs)
+        if not ok and not quiet:
+            self.log.info("trend filter blocks %s: close=%.2f vs %s", direction,
+                          bar.close, ", ".join(f"{n}={v:.2f}" for n, v in pairs))
+        return ok
+
+    def _enter(self, direction, bar):
+        if self.traded_today:
+            self.log.info("%s %s signal ignored — already traded today "
+                          "(one trade per day)", self.code, direction)
+            return
+        if self.cfg.only_side != "BOTH" and \
+           (self.cfg.only_side == "CALL") != (direction == LONG):
+            self.log.info("signal %s ignored (only_side=%s)", direction, self.cfg.only_side)
+            return
+        self.log.info("*** %s ENTRY signal at %s (close %.2f) ***",
+                      direction, bar.time_key, bar.close)
+        try:
+            pos = self.trader.open_position(self.code, direction, float(bar.close),
+                                            R=self.R, cfg=self.cfg)
+            if pos:
+                self.traded_today = True
+        except Exception as e:
+            self.log.error("entry failed: %s", e)
+            return self.disable("entry error")
+        if pos is None:
+            return self.disable("entry order not filled in time")
+        self.position, self.state = pos, direction
+        self.cnt_9 = self.cnt_rng = self.cnt_50 = 0
+
+    # --------------------------------- exits ----------------------------------- #
+    def _check_underlying_touch(self, sess):
+        """0.4R rule: exit when the STOCK TOUCHES ±0.4R from its price at the
+        option buy. Touch-based: (a) completed bars since the fill (covers
+        touches between polls) + (b) live quote (intrabar touch right now)."""
+        cfg, pos = self.cfg, self.position
+        if pos is None or cfg.underlying_exit_r <= 0 or not self._rule("r04"):
+            return
+        spot0, R = pos.get("entry_spot"), pos.get("R")
+        if not spot0 or not R:
+            return
+        thr = float(R) * cfg.underlying_exit_r
+        hit = None
+        try:
+            since = sess[sess["time_key"] >= pos["opened_at"].replace(tzinfo=None)]
+        except Exception:
+            since = sess.iloc[0:0]
+        if len(since):
+            if pos["direction"] == LONG:
+                hi = float(since["high"].max())
+                if hi >= spot0 + thr:
+                    hit = hi
+            else:
+                lo = float(since["low"].min())
+                if lo <= spot0 - thr:
+                    hit = lo
+        if hit is None:
+            try:
+                px = float(self.trader.snapshot(self.code)["last_price"])
+            except Exception:
+                px = None
+            if px:
+                if pos["direction"] == LONG and px >= spot0 + thr:
+                    hit = px
+                elif pos["direction"] == SHORT and px <= spot0 - thr:
+                    hit = px
+        if hit is None:
+            return
+        self._close("stock touched %.2f vs entry-spot %.2f +/-%.2f (0.4R)" % (hit, spot0, thr))
+
+    def _rule(self, key):
+        return bool(self.gui_rules.get(key, True))
+
+    def check_exit(self, bar):
+        pos = self.position
+        held = self.trader.position_qty(pos["option_code"])
+        if held is not None and held <= 0:
+            self.log.info("position already closed (take-profit hit?)")
+            return self._after_close()
+        o, c, d = bar.open, bar.close, pos["direction"]
+        if d == LONG:
+            bear = c < o
+            if self._rule("ema21") and bear and c < bar.ema21:
+                return self._close("bearish close below 21EMA")
+            self.cnt_50 = self.cnt_50 + 1 if (bear and c < bar.ma50) else 0
+            if self._rule("ma50") and self.cnt_50 >= 2:
+                return self._close("2 bearish closes below 50MA")
+            if self._rule("ma100") and bear and c < bar.ma100:
+                return self._close("bearish close below 100MA")
+            self.cnt_9 = self.cnt_9 + 1 if (bear and c < bar.ema9) else 0
+            if self._rule("ema9") and self.cnt_9 >= 2:
+                return self._close("2 bearish closes below 9EMA")
+            self.cnt_rng = self.cnt_rng + 1 if (bear and c < self.L) else 0
+            if self._rule("range") and self.cnt_rng >= 2:
+                return self._close("2 bearish closes below opening low")
+        else:
+            bull = c > o
+            if self._rule("ema21") and bull and c > bar.ema21:
+                return self._close("bullish close above 21EMA")
+            self.cnt_50 = self.cnt_50 + 1 if (bull and c > bar.ma50) else 0
+            if self._rule("ma50") and self.cnt_50 >= 2:
+                return self._close("2 bullish closes above 50MA")
+            if self._rule("ma100") and bull and c > bar.ma100:
+                return self._close("bullish close above 100MA")
+            self.cnt_9 = self.cnt_9 + 1 if (bull and c > bar.ema9) else 0
+            if self._rule("ema9") and self.cnt_9 >= 2:
+                return self._close("2 bullish closes above 9EMA")
+            self.cnt_rng = self.cnt_rng + 1 if (bull and c > self.H) else 0
+            if self._rule("range") and self.cnt_rng >= 2:
+                return self._close("2 bullish closes above opening high")
+
+    def _close(self, reason):
+        self.log.info("*** EXIT: %s ***", reason)
+        try:
+            self.trader.close_position(self.position, reason)
+        except Exception as e:
+            self.log.error("closing failed (%s) — CHECK THE ACCOUNT MANUALLY", e)
+        self._after_close()
+
+    def _after_close(self, reason=""):
+        self.state = "DONE"
+        self.log.info("%s position closed (%s) — DONE, no more entries today",
+                      self.code, reason)
+
+    def eod_flat(self):
+        if self.position is not None:
+            self.log.info("hard flat at %s", self.cfg.eod_flat_hhmm)
+            try:
+                self.trader.close_position(self.position, "EOD")
+            except Exception as e:
+                self.log.error("EOD close failed: %s", e)
+            self._after_close()
+        self.state = "DONE"
+
+    def disable(self, reason):
+        if self.position is None:
+            self.state = "DONE"
+        self.disabled_reason = reason
+        self.log.warning("no more trades today: %s", reason)
+
+    def status_line(self):
+        if self.position is not None:
+            p = self.position
+            book = (f"pos: {p['direction']} {p['option_code']} x{p['qty']} "
+                    f"entry={p['entry_price']} tp={p['tp_price']} "
+                    f"spot0={p.get('entry_spot', 0):.2f}")
+        else:
+            book = "flat"
+        if self.H is None:
+            rng = f"range: {self._range_bars}/{self.cfg.opening_minutes} bars"
+            trigs = ""
+        else:
+            rng = f"H={self.H:.2f} L={self.L:.2f} R={self.R:.2f}"
+            trigs = (f" | triggers ↑{self.H + self.cfg.trigger_frac * self.R:.2f}"
+                     f" ↓{self.L - self.cfg.trigger_frac * self.R:.2f}")
+        armed = ""
+        if self.state == "SCANNING" and self.confirm_dir:
+            armed = f" | armed: {self.confirm_dir} since {self.confirm_time.strftime('%H:%M')}"
+        last = (self.last_bar.strftime("%H:%M")
+                if self.last_bar.year > 1900 else "—")
+        stopped = f" | stopped: {self.disabled_reason}" if self.disabled_reason else ""
+        return (f"[{self.symbol}] {self.state:<8} | {book} | {rng}{trigs}{armed} "
+                f"| close={self.last_close if self.last_close is not None else '—'} "
+                f"| last bar {last}{stopped}")
+
+
+# --------------------------------------------------------------------------- #
+#  CLI                                                                         #
+# --------------------------------------------------------------------------- #
+def parse_args():
+    import argparse
+    p = argparse.ArgumentParser(description="Futu ORB options bot")
+    p.add_argument("--symbols", help="comma list, e.g. AAPL,TSLA")
+    p.add_argument("--expiry", help="index (0=nearest, 1=next, ...) or YYYY-MM-DD")
+    p.add_argument("--strike-offset", type=int, help="0=ATM, +N=OTM, -N=ITM")
+    p.add_argument("--option-code", help="trade exactly this, e.g. US.AAPL261113C00235000")
+    p.add_argument("--only-side", choices=("CALL", "PUT", "BOTH"))
+    p.add_argument("--tp", type=float,
+                   help="take-profit as a fraction of fill, e.g. 0.28 = +28 percent")
+    p.add_argument("--budget", type=float,
+                   help="投入金額 per symbol in USD; converted to contracts at the entry ask")
+    p.add_argument("--list-expiries", metavar="SYMBOL",
+                   help="print available expiries for SYMBOL and exit")
+    p.add_argument("--no-dry-run", action="store_true", help="actually send orders (SIM env)")
+    return p.parse_args()
+
+
+def list_expiries(cfg, symbol):
+    code = f"US.{symbol}"
+    today = datetime.now(TZ_NY).strftime("%Y-%m-%d")
+    if cfg.option_data_source == "yfinance":
+        if yf is None:
+            raise SystemExit("yfinance not installed — run: uv add yfinance")
+        try:
+            exps = YOptionData(cfg).expiries(code)
+        except Exception as e:
+            raise SystemExit(f"yfinance failed for {symbol}: {e}")
+        if not exps:
+            raise SystemExit(f"no expiries found for {symbol}")
+        for i, e in enumerate(exps):
+            print(f"{i}: {e}{'   <-- 0DTE' if e == today else ''}")
+        return
+    # futu path (OPRA LV1)
+    qc = OpenQuoteContext(cfg.host, cfg.port)
+    ret, df = qc.get_option_expiration_date(code)
+    qc.close()
+    if ret != RET_OK:
+        if "權限" in str(df) or "permission" in str(df).lower():
+            raise SystemExit("No US option quote permission on this OpenD account.\n"
+                             "Either grant the pack, or keep option_data_source='yfinance'.\n"
+                             f"Raw error: {df}")
+        raise SystemExit(df)
+    col = next((c for c in ("strike_time", "expiry_date", "expire_date", "strike_date")
+                if c in df.columns), None)
+    if col is None:
+        raise SystemExit(f"unexpected expiry columns: {list(df.columns)}")
+    for i, e in enumerate(sorted({str(x)[:10] for x in df[col]})):
+        print(f"{i}: {e}{'   <-- 0DTE' if e == today else ''}")
+
+
+# --------------------------------------------------------------------------- #
+#  Main loop                                                                   #
+# --------------------------------------------------------------------------- #
+def main():
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)-7s %(name)-8s %(message)s",
+                        datefmt="%H:%M:%S")
+    cfg = Config()
+    a = parse_args()
+    if a.list_expiries:
+        list_expiries(cfg, a.list_expiries)
+        return
+    if a.symbols:
+        cfg.symbols = tuple(s.strip().upper() for s in a.symbols.split(","))
+    if a.expiry:
+        cfg.expiry_pick = a.expiry if len(a.expiry) == 10 else int(a.expiry)
+    if a.strike_offset is not None:
+        cfg.strike_offset = a.strike_offset
+    if a.option_code:
+        cfg.option_code = a.option_code
+    if a.only_side:
+        cfg.only_side = a.only_side
+    if a.tp is not None:
+        cfg.tp_pct = a.tp
+    if a.budget is not None:
+        cfg.budget_per_symbol = a.budget
+    if a.no_dry_run:
+        cfg.dry_run = False
+    trader = Trader(cfg)
+    engines = [SymbolEngine(cfg, trader, s) for s in cfg.symbols]
+    log = logging.getLogger("main")
+    log.info("started | symbols=%s opening=%dmin tp=%.0f%% budget=%s exitR=%.1f "
+             "cutoff=%s flat=%s env=%s dry_run=%s optsrc=%s",
+             cfg.symbols, cfg.opening_minutes, cfg.tp_pct * 100,
+             (f"${cfg.budget_per_symbol:.0f}/sym" if cfg.budget_per_symbol > 0
+              else "off (fixed contracts)"),
+             cfg.underlying_exit_r, cfg.entry_cutoff_hhmm,
+             cfg.eod_flat_hhmm, cfg.trd_env, cfg.dry_run, cfg.option_data_source)
+    h, m = map(int, cfg.eod_flat_hhmm.split(":"))
+    eh, em = map(int, cfg.session_end.split(":"))
+    last_beat = time.monotonic()
+    weekend_logged_for = None
+    try:
+        while True:
+            now = datetime.now(TZ_NY)
+            if now.weekday() >= 5:
+                if weekend_logged_for != now.date():
+                    log.info("weekend — idling (US market closed)")
+                    weekend_logged_for = now.date()
+                time.sleep(300)
+                continue
+            open_dt = now.replace(hour=9, minute=30, second=0, microsecond=0)
+            eod_dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            end_dt = now.replace(hour=eh, minute=em, second=0, microsecond=0)
+            if now < open_dt:
+                remain = int((open_dt - now).total_seconds())
+                if remain > 90:
+                    log.info("pre-open: US session starts 09:30 ET (in ~%d min) — waiting",
+                             remain // 60)
+                time.sleep(max(1, remain - 5))
+                continue
+            if now >= end_dt:
+                break
+            for eng in engines:
+                try:
+                    eng.poll(now)
+                except Exception:
+                    eng.log.exception("poll error")
+            if cfg.heartbeat_min and time.monotonic() - last_beat >= cfg.heartbeat_min * 60:
+                log.info("-- heartbeat | %s ET --", now.strftime("%H:%M:%S"))
+                for eng in engines:
+                    log.info(eng.status_line())
+                last_beat = time.monotonic()
+            if now >= eod_dt:
+                for eng in engines:
+                    eng.eod_flat()
+            time.sleep(cfg.poll_sec)
+    except KeyboardInterrupt:
+        log.warning("interrupted by user")
+    finally:
+        for eng in engines:
+            eng.eod_flat()
+        trader.close()
+        log.info("done")
+
+
+if __name__ == "__main__":
+    main()
