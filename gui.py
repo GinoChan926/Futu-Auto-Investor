@@ -96,7 +96,7 @@ class TradeRow:
 
     @property
     def strike_txt(self):
-        return f"{self.strike:.2f}" if self.strike else "ATM"
+        return f"{self.strike:.2f}" if self.strike else "AUTO"
 
     @property
     def buy_txt(self):
@@ -185,7 +185,7 @@ class BotGUI(tk.Tk):
         self.main.grid(row=1, column=0, sticky="nsew")
         self._build_setup_frame(self.main)
 
-        self.log = tk.Text(self, height=9, wrap="word")
+        self.log = tk.Text(self, height=4, wrap="word")
         self.log.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
         self._log("GUI ready. Set panel → ADD rows (each keeps its own strategy) → START.")
 
@@ -221,7 +221,9 @@ class BotGUI(tk.Tk):
         self.expiry_list.bind("<<ListboxSelect>>", lambda _e: self.load_chain())
         ttk.Button(f1, text="Refresh spot", command=self._refresh_spot).grid(row=2, column=0, sticky="ew", pady=(8, 0))
 
-        f2 = ttk.LabelFrame(parent, text="2) Chain — click a strike (none = ATM). Prices shown live.", padding=8)
+        f2 = ttk.LabelFrame(parent,
+                            text="2) Chain — click a strike to pin it (click again to un-pin). Prices shown live.",
+                            padding=8)
         f2.grid(row=base, column=1, sticky="nsew", padx=(0, 8))
         f2.rowconfigure(1, weight=1)
         f2.columnconfigure(0, weight=1)
@@ -236,19 +238,23 @@ class BotGUI(tk.Tk):
         ysb.grid(row=1, column=1, sticky="ns")
         self.chain_tree.configure(yscrollcommand=ysb.set)
         self.chain_tree.bind("<<TreeviewSelect>>", self._on_chain_select)
-        self.pick_label = ttk.Label(f2, text="No strike selected → engine buys ATM of the signal side.",
+        self.pick_label = ttk.Label(f2,
+                                    text="No strike pinned — engine auto-picks the strike NEAREST to the trigger price (H+0.1R / L−0.1R) once the range locks.",
                                     font=("Helvetica", 11, "bold"), wraplength=420, justify="left")
         self.pick_label.grid(row=2, column=0, sticky="w", pady=(8, 0))
 
         f3 = ttk.LabelFrame(parent, text="3) Strategy for the NEXT row you ADD", padding=8)
         f3.grid(row=base, column=2, sticky="nsew")
-        f3.columnconfigure(0, weight=1)
+        f3.columnconfigure(1, weight=1)
         r = 0
         ttk.Label(f3, text="Budget per symbol ($)").grid(row=r, column=0, sticky="w")
         ttk.Entry(f3, textvariable=self.budget_var, width=14).grid(row=r, column=0, sticky="e")
         r += 1
-        ttk.Label(f3, textvariable=self.est_var, foreground="#0a5ba0",
-                  wraplength=260, justify="left").grid(row=r, column=0, sticky="w")
+        est_lbl = ttk.Label(f3, textvariable=self.est_var, foreground="#0a5ba0",
+                            justify="left", wraplength=300)
+        est_lbl.grid(row=r, column=0, columnspan=2, sticky="ew")
+        est_lbl.bind("<Configure>",
+                     lambda e: e.widget.configure(wraplength=max(240, e.width - 4)))
         r += 1
         box = ttk.Frame(f3)
         box.grid(row=r, column=0, sticky="w", pady=4)
@@ -283,27 +289,38 @@ class BotGUI(tk.Tk):
         ttk.Label(f3, text="Selling rules (OR — tick any)", font=("Helvetica", 11, "bold")).grid(
             row=r, column=0, sticky="w", pady=(8, 0))
         r += 1
-        for key, text in EXIT_ROWS:
+        for i, (key, text) in enumerate(EXIT_ROWS):
             ttk.Checkbutton(f3, text=text, variable=self.exits[key]).grid(
-                row=r, column=0, sticky="w", pady=1)
-            r += 1
+                row=r + i // 2, column=i % 2, sticky="w", pady=1, padx=(0, 10))
+        r += (len(EXIT_ROWS) + 1) // 2
         ttk.Button(f3, text="＋ ADD TO TRADE LIST", command=self.add_to_cart).grid(
             row=r, column=0, sticky="ew", pady=(10, 3), ipady=4)
+        ttk.Button(f3, text="↺ UPDATE SELECTED", command=self.update_selected_row).grid(
+            row=r, column=1, sticky="ew", pady=(10, 3), ipady=4, padx=(6, 0))
         r += 1
-        ttk.Button(f3, text="↺ UPDATE SELECTED ROW (from panel)", command=self.update_selected_row).grid(
-            row=r, column=0, sticky="ew", pady=(0, 6))
-        r += 1
-        cols2 = ("symbol", "expiry", "strike", "rng", "tp", "budget")
-        self.cart_tree = ttk.Treeview(f3, columns=cols2, show="headings", height=6)
-        for col, txt, w in (("symbol", "Sym", 60), ("expiry", "Expiry", 80), ("strike", "Strike", 55),
-                            ("rng", "Rng", 40), ("tp", "TP", 40), ("budget", "Budget", 55)):
-            self.cart_tree.heading(col, text=txt)
-            self.cart_tree.column(col, width=w, anchor="center")
-        self.cart_tree.grid(row=r, column=0, sticky="nsew", pady=(0, 4))
-        self.cart_tree.bind("<<TreeviewSelect>>", self._load_row_into_panel)
-        r += 1
-        ttk.Button(f3, text="✕ Remove selected", command=self.remove_from_cart).grid(
-            row=r, column=0, sticky="ew")
+
+        # Full-width trade list band (main panel only). The ADD dialog does NOT
+        # build its own list — it reuses this one, so rows added mid-session
+        # appear here when the popup closes.
+        if not with_underlying:
+            band = ttk.LabelFrame(parent, text="Trade list — click a row to edit it", padding=8)
+            band.grid(row=base + 1, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
+            band.columnconfigure(0, weight=1)
+            band.rowconfigure(0, weight=1)
+            cols2 = ("symbol", "expiry", "strike", "rng", "tp", "budget")
+            self.cart_tree = ttk.Treeview(band, columns=cols2, show="headings", height=7)
+            for col, txt, w in (("symbol", "Sym", 70), ("expiry", "Expiry", 90),
+                                ("strike", "Strike", 60), ("rng", "Rng", 45),
+                                ("tp", "TP", 45), ("budget", "Budget", 60)):
+                self.cart_tree.heading(col, text=txt)
+                self.cart_tree.column(col, width=w, anchor="center")
+            self.cart_tree.grid(row=0, column=0, sticky="nsew")
+            cart_sb = ttk.Scrollbar(band, orient="vertical", command=self.cart_tree.yview)
+            cart_sb.grid(row=0, column=1, sticky="ns")
+            self.cart_tree.configure(yscrollcommand=cart_sb.set)
+            self.cart_tree.bind("<<TreeviewSelect>>", self._load_row_into_panel)
+            ttk.Button(band, text="✕ Remove selected", command=self.remove_from_cart).grid(
+                row=1, column=0, sticky="ew", pady=(6, 0))
     # ------------------------------------------------------------ parsers
     def _tp(self):
         if self.tp_mode.get() == "custom":
@@ -387,7 +404,9 @@ class BotGUI(tk.Tk):
             return
         strike = self._strike_sel()
         if strike is None or self.chain_df.empty or "side" not in self.chain_df.columns:
-            self.est_var.set("select a strike for a contract estimate (ATM resolved at entry)")
+            self.est_var.set("no strike pinned — engine auto-picks the strike NEAREST to "
+                             "the trigger price (H+0.1R / L−0.1R) once the range locks; "
+                             "click a strike to override")
             return
         parts = []
         for side in ("CALL", "PUT"):
@@ -569,6 +588,12 @@ class BotGUI(tk.Tk):
     def _on_chain_select(self, event=None):
         sel = self.chain_tree.selection()
         if not sel:
+            # strike deselected (clicked again) — restore the default hint
+            self._update_est()
+            self.pick_label.configure(
+                text="No strike pinned — engine auto-picks the strike NEAREST to "
+                     "the trigger price (H+0.1R / L−0.1R) once the range locks; "
+                     "click a strike to override.")
             return
         vals = self.chain_tree.item(sel[0], "values")
         if not vals:
@@ -576,13 +601,12 @@ class BotGUI(tk.Tk):
         strike = float(vals[0])
         self._update_est()
         self.pick_label.configure(
-            text=f"Strike {strike:.2f} selected — side decided by the signal "
+            text=f"Strike {strike:.2f} pinned — side decided by the signal "
                  f"(LONG→CALL / SHORT→PUT). {self.est_var.get()}")
 
     def _on_chain_click(self, event):
         # runs BEFORE Treeview's own click-handler (bindtag order):
-        # if the row being pressed is already selected, schedule a deselect
-        # so the second click acts as "unselect" (back to ATM/auto strike)
+        # pressing an already-selected row schedules a deselect (toggle off)
         if getattr(self, "_chain_deselect_scheduled", False):
             return
         try:
@@ -598,9 +622,15 @@ class BotGUI(tk.Tk):
             try:
                 self.chain_tree.selection_remove(self.chain_tree.selection())
                 self._update_est()
+                self.pick_label.configure(
+                    text="No strike pinned — engine auto-picks the strike NEAREST to "
+                         "the trigger price (H+0.1R / L−0.1R) once the range locks; "
+                         "click a strike to override.")
             except Exception:
                 pass
+
         self.after_idle(_deselect)
+        self._reset_selected_row_strike()  # un-pin also resets selected row to AUTO
 
     def add_to_cart(self):
         s, expiry = self._sym(), self._expiry_sel()
@@ -745,16 +775,27 @@ class BotGUI(tk.Tk):
         # expiry/strike — guarded: a failure here must NOT block the repaint
         try:
             if self._sym() == row.symbol:
+                old_expiry = row.expiry
                 exp = self._expiry_sel()
                 if exp:
                     row.expiry = str(exp)[:10]
                 strike = self._strike_sel()
                 if strike is not None and str(strike).strip():
                     row.strike = float(str(strike).strip().replace("$", ""))
-                    row.strike_txt = f"{row.strike:g}"
-                else:
+                elif exp and str(exp)[:10] == old_expiry:
+                    # nothing pinned while the panel is showing this row's own
+                    # expiry → the un-pin was deliberate: the row goes back to
+                    # AUTO (engine picks the strike nearest to the trigger).
                     row.strike = None
-                    row.strike_txt = "ATM"
+                    self._log(f"{row.symbol}: nothing pinned — strike reset to AUTO "
+                              "(engine picks the strike nearest to the trigger price)")
+                else:
+                    keep = f"{row.strike:g}" if getattr(row, "strike", None) else "AUTO"
+                    self._log(f"{row.symbol}: nothing pinned, panel not on this row's "
+                              f"expiry — keeping strike {keep}")
+            else:
+                self._log(f"{row.symbol}: symbol selector is on {self._sym()} — "
+                          "expiry/strike NOT changed (switch back first).")
         except Exception as e:
             self._log(f"{row.symbol}: expiry/strike not saved — {e!r} "
                       "(budget/TP/range still saved)")
@@ -790,6 +831,28 @@ class BotGUI(tk.Tk):
             self._log(f"Removed trade: {row.symbol} {row.expiry}.")
         self.cart_tree.delete(sel[0])
 
+    def _reset_selected_row_strike(self):
+        """Second click on a pinned strike (un-pin): any selected trade-list
+        row goes back to strike=AUTO — the engine re-picks the nearest strike
+        to the trigger price at entry. Expiry and all other settings stay."""
+        # skip while the ADD popup is open — that panel is for a NEW row and
+        # must never silently edit a saved row behind it
+        if any(isinstance(w, tk.Toplevel) for w in self.winfo_children()):
+            return
+        if not hasattr(self, "cart_tree"):
+            return
+        for iid in self.cart_tree.selection():
+            row = next((r for r in self.cart if getattr(r, "iid", None) == iid), None)
+            if row is None or row.strike is None:
+                continue  # unknown row, or already AUTO
+            row.strike = None
+            if self.cart_tree.exists(iid):
+                vals = list(self.cart_tree.item(iid, "values"))
+                if len(vals) > 2:
+                    vals[2] = "AUTO"
+                    self.cart_tree.item(iid, values=vals)
+            self._log(f"[un-pin] {row.symbol} row strike → AUTO "
+                      "(engine picks nearest to trigger at entry)")
     # ------------------------------------------------------------- trading
     def start_trading(self):
         if self.engine_running:
@@ -804,6 +867,7 @@ class BotGUI(tk.Tk):
         self.engine_thread = threading.Thread(target=self._worker, daemon=True)
         self.engine_thread.start()
         self.after(1000, self._enter_monitor)
+        self._trading_layout()
 
     def _worker(self):
         trader = None
@@ -1186,6 +1250,15 @@ class BotGUI(tk.Tk):
         self.cmd_q.put(("EDIT", eng, {"budget": budget, "om": om, "tp": tp,
                                       "buy": buy, "expiry": expiry, "strike": strike}))
         self._log(f"{eng.symbol}: strategy change queued — applied on the engine's next poll.")
+
+    def _trading_layout(self):
+        """START pressed: grow the log for session-watching, paid for by the
+        trade-list tree (3 visible rows + scrollbar) so the strategy panel
+        keeps its full height and nothing clips."""
+        self.log.configure(height=10)
+        if hasattr(self, "cart_tree"):
+            self.cart_tree.configure(height=3)
+        self._log("log expanded for the session — trade list shows 3 rows (scrolls; click a row to load it)")
 
     def _open_add_dialog(self):
         if not self.engine_running:

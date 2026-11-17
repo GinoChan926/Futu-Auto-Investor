@@ -31,7 +31,7 @@ NOT financial advice. Options day trading can lose money extremely fast. !!!
 import logging
 import time
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -301,8 +301,8 @@ class Trader:
         return df.iloc[0]
 
     # ---- contract resolution ----
-    def _manual_option_code(self, direction):
-        code = self.cfg.option_code.strip().upper()
+    def _manual_option_code(self, direction, cfg):
+        code = (cfg.option_code or "").strip().upper()
         if not code.startswith("US."):
             code = "US." + code
         m = re.match(r"^US\.([A-Z]+)(\d{6})([CP])(\d{8})$", code)  # OCC input
@@ -318,9 +318,8 @@ class Trader:
         self.log.info("option (manual): %s", code)
         return code
 
-    def pick_option(self, stock_code, direction, spot):
+    def pick_option(self, stock_code, direction, spot, cfg):
         """Futu-chain picker (OPRA LV1 → real-time codes + bid/ask)."""
-        cfg = self.cfg
         want = "CALL" if direction == LONG else "PUT"
 
         # 1) expiry menu
@@ -395,8 +394,10 @@ class Trader:
         if m:  # padded OCC leaked in → Futu dialect
             code = f"US.{m.group(1)}{m.group(2)}{m.group(3)}{int(m.group(4))}"
 
-        self.log.info("option pick: %s | %s %s K=%s (spot %.2f, offset %+d)",
-                      code, expiry, want, row["strike_price"], spot, cfg.strike_offset)
+        self.log.info("option pick: %s | %s %s K=%s (spot %.2f, target %s)",
+                      code, expiry, want, row["strike_price"], spot,
+                      f"{float(cfg.strike_target):.2f}" if cfg.strike_target is not None
+                      else f"ATM offset {int(cfg.strike_offset):+d}")
         return code
 
     # ---- orders ----
@@ -479,13 +480,13 @@ class Trader:
     # ---- position lifecycle ----
     def open_position(self, stock_code, direction, spot, R=None, cfg=None):
         cfg = cfg or self.cfg
-        # 1) resolve the contract
+        # 1) resolve the contract (engine cfg — per-symbol strike/expiry/budget)
         if cfg.option_code:
-            opt_code = self._manual_option_code(direction)
+            opt_code = self._manual_option_code(direction, cfg)
         elif cfg.option_data_source == "yfinance":
             opt_code = self._yod().pick(stock_code, direction, spot)
         else:
-            opt_code = self.pick_option(stock_code, direction, spot)
+            opt_code = self.pick_option(stock_code, direction, spot, cfg)
 
         # 2) option quotes → budget sizing (needs OPRA LV1)
         n = int(cfg.contracts)
@@ -494,44 +495,36 @@ class Trader:
             s = self.snapshot(opt_code)
             bid, ask = float(s["bid_price"]), float(s["ask_price"])
         except Exception as e:
-            self.log.warning("option snapshot failed (%s) — entry falls back to MARKET", e)
+            self.log.warning("option snapshot failed (%s) — sizing falls back "
+                             "to cfg.contracts=%d", e, n)
 
         if bid > 0 and ask > 0 and cfg.budget_per_symbol > 0:
             n = max(1, int(cfg.budget_per_symbol // (ask * 100)))
             self.log.info("budget %.2f / (%.2f×100) → %d contract(s)",
                           cfg.budget_per_symbol, ask, n)
 
-        # 3) entry: priced LIMIT when quotes exist, MARKET fallback
+        # 3) entry: MARKET immediately (spec: 確認後立刻以市價買入)
+        self.log.info("entry MARKET x%d (bid %.2f / ask %.2f)", n, bid, ask)
         entry = None
-        if bid > 0 and ask > 0:
-            px = _tick_round(min((bid + ask) / 2 * 1.03, ask))
-            self.log.info("entry LIMIT %.2f x%d (bid %.2f / ask %.2f)", px, n, bid, ask)
-            oid = self.place(opt_code, TrdSide.BUY, n, px, remark="ob-entry")
-            ok, avg = self.wait_filled(oid, cfg.max_order_wait_sec)
-            if ok:
-                entry = round(avg, 2) if (avg and avg > 0) else px
-            else:
-                self.cancel(oid)
-                self.log.warning("limit unfilled → MARKET fallback")
-
-        if entry is None:
-            oid = self.place(opt_code, TrdSide.BUY, n, 0.0,
-                             otype=OrderType.MARKET, remark="ob-entry")
-            ok, avg = self.wait_filled(oid, cfg.max_order_wait_sec)
-            if not ok:
-                self.cancel(oid)
-            if cfg.dry_run:
-                entry = round(cfg.dry_run_fill_price, 2)
-            elif ok and avg and avg > 0:
-                entry = round(avg, 2)
-            else:
-                held, avg_cost = self._position_snapshot(opt_code)
-                if not held:
-                    self.log.warning("entry order %s did not fill — no position", oid)
-                    return None
-                self.log.warning("entry order %s unconfirmed but position exists (qty=%s) "
-                                 "— managing it", oid, held)
-                entry = round(avg_cost or 0.0, 2)
+        oid = self.place(opt_code, TrdSide.BUY, n, 0.0,
+                         otype=OrderType.MARKET, remark="ob-entry")
+        ok, avg = self.wait_filled(oid, cfg.max_order_wait_sec)
+        if not ok:
+            self.cancel(oid)
+        if cfg.dry_run:
+            # dry-run market fill = live ask (realistic paper P/L);
+            # no live quote → placeholder dry_run_fill_price
+            entry = round(ask, 2) if ask > 0 else round(cfg.dry_run_fill_price, 2)
+        elif ok and avg and avg > 0:
+            entry = round(avg, 2)
+        else:
+            held, avg_cost = self._position_snapshot(opt_code)
+            if not held:
+                self.log.warning("entry order %s did not fill — no position", oid)
+                return None
+            self.log.warning("entry order %s unconfirmed but position exists (qty=%s) "
+                             "— managing it", oid, held)
+            entry = round(avg_cost or 0.0, 2)
 
         if cfg.dry_run:
             self._dry_qty[opt_code] = n
@@ -544,7 +537,7 @@ class Trader:
                            otype=OrderType.MARKET, remark="ob-reverse")
             return None
 
-        # 4) premium sanity guard (market fallback can fill above expectations)
+        # 4) premium sanity guard (market orders can fill above expectations)
         if cfg.max_premium and entry > cfg.max_premium:
             self.log.warning("premium guard: filled %.2f > max %.2f — reversing",
                              entry, cfg.max_premium)
@@ -579,7 +572,7 @@ class Trader:
     def close_position(self, pos, reason=""):
         code, qty = pos["option_code"], int(pos["qty"])
         if pos.get("tp_order_id"):
-            self.cancel(pos["tp_order_id"])                   # remove resting TP first
+            self.cancel(pos["tp_order_id"])  # remove resting TP first
         held = self.position_qty(code)
         if held is not None and held <= 0:
             self.log.info("%s already flat (take-profit likely hit)", code)
@@ -587,13 +580,33 @@ class Trader:
             return
         if self.cfg.dry_run:
             self._dry_qty[code] = 0
-            self.log.info("[DRY] MARKET close %s x%s (%s)", code, qty, reason)
+            px = None
+            try:
+                s = self.snapshot(code)
+                bid, last = float(s["bid_price"]), float(s["last_price"])
+                px = bid if bid > 0 else (last if last > 0 else None)
+            except Exception:
+                pass
+            entry = float(pos.get("entry_price") or 0)
+            if px and entry > 0:
+                pnl = (px - entry) * 100 * qty
+                self.log.info("[DRY] MARKET close %s x%s @ ~%.2f (%s) | P/L ≈ %+.0f USD "
+                              "(%+.1f%% vs entry %.2f)",
+                              code, qty, px, reason, pnl, (px / entry - 1) * 100, entry)
+            else:
+                self.log.info("[DRY] MARKET close %s x%s (%s) — no live option quote, "
+                              "P/L unknown", code, qty, reason)
             return
         qty = int(held) if held else qty
         try:
             oid = self.place(code, TrdSide.SELL, qty, 0.0,
                              otype=OrderType.MARKET, remark="ob-exit")
-            ok, _ = self.wait_filled(oid, self.cfg.max_order_wait_sec)
+            ok, avg = self.wait_filled(oid, self.cfg.max_order_wait_sec)
+            entry = float(pos.get("entry_price") or 0)
+            if ok and avg and entry > 0:
+                pnl = (float(avg) - entry) * 100 * qty
+                self.log.info("CLOSED %s x%s @ %.2f (%s) | P/L %+.0f USD",
+                              code, qty, float(avg), reason, pnl)
             if not ok:
                 self.log.critical("close order %s not confirmed for %s — "
                                   "CHECK THE ACCOUNT MANUALLY", oid, code)
@@ -630,6 +643,10 @@ class SymbolEngine:
         self._range_bars = 0
         self.gui_rules = {}
         self.traded_today = False   # one trade per symbol per day
+        self.protection_until = None     # protection-window end (fill+31 min)
+        self._gate_logged = set()        # rules already logged as HELD this window
+        self._protection_expired = False
+        self._lock_logged = False
 
     def _ensure_warmup(self, now_et):
         if self.warmup is None:
@@ -725,20 +742,32 @@ class SymbolEngine:
         o, h, l, c = bar.open, bar.high, bar.low, bar.close
         H, L, R = self.H, self.L, self.R
 
+        # one-time log: trigger prices for both sides (strike picked at entry)
+        if not self._lock_logged:
+            self._lock_logged = True
+            self.log.info("range locked — CALL trigger %.2f / PUT trigger %.2f "
+                          "(nearest strike auto-picked at entry%s)",
+                          H + self.cfg.trigger_frac * R, L - self.cfg.trigger_frac * R,
+                          "; GUI pin overrides" if self.cfg.strike_target is not None else "")
+
+        # over-extension (0.5R band, stock 1-min candles, HIGH/LOW basis, strict):
+        # ANY candle beyond the band abandons the symbol for the day
+        if h > H + self.cfg.abort_frac * R:
+            return self.disable(f"over-extended: high {h} > H+0.5R")
+        if l < L - self.cfg.abort_frac * R:
+            return self.disable(f"over-extended: low {l} < L-0.5R")
+
         # A) breakout rule: confirmation (an EARLIER candle) + trigger candle.
-        #    Intervening candles do NOT reset the setup (sticky confirmation).
+        #    Sticky: intervening candles do NOT reset the setup. The trigger
+        #    candle must be a LATER candle than the confirmation candle.
         if is_live and self.cfg.buy_rule_breakout and \
                 self.confirm_dir and t > self.confirm_time:
             if self.confirm_dir == LONG:
-                if c > o and h > H + self.cfg.trigger_frac * R and c >= (h + l) / 2:
-                    if h > H + self.cfg.abort_frac * R:
-                        return self.disable(f"trigger over-extended: high {h} > H+0.5R")
+                if c > o and h >= H + self.cfg.trigger_frac * R and c >= (h + l) / 2:
                     if not self.cfg.buy_rule_ma or self._trend_ok(bar, LONG):
                         return self._enter(LONG, bar)
             else:
-                if c < o and l < L - self.cfg.trigger_frac * R and c <= (h + l) / 2:
-                    if l < L - self.cfg.abort_frac * R:
-                        return self.disable(f"trigger over-extended: low {l} < L-0.5R")
+                if c < o and l <= L - self.cfg.trigger_frac * R and c <= (h + l) / 2:
                     if not self.cfg.buy_rule_ma or self._trend_ok(bar, SHORT):
                         return self._enter(SHORT, bar)
 
@@ -749,19 +778,16 @@ class SymbolEngine:
             if self._trend_ok(bar, SHORT, quiet=True):
                 return self._enter(SHORT, bar)
 
-        # C) confirmation maintenance — STICKY: a close back between L and H
-        #    does NOT cancel an armed setup (white→black→white still triggers).
+        # C) sticky confirmation maintenance (close-basis, >=/<= boundaries)
         self._update_confirmation(bar)
 
     def _update_confirmation(self, bar):
-        c, H, L, R = bar.close, self.H, self.L, self.R
-        if c > H:
-            if c > H + self.cfg.abort_frac * R:
-                return self.disable(f"upside breakout ran away: close {c} > H+0.5R")
+        """Sticky confirmation, close-basis. The 0.5R abandonment now lives
+        in on_bar (high/low basis, every candle)."""
+        c, H, L = bar.close, self.H, self.L
+        if c >= H:
             self.confirm_dir, self.confirm_time = LONG, bar.time_key
-        elif c < L:
-            if c < L - self.cfg.abort_frac * R:
-                return self.disable(f"downside breakout ran away: close {c} < L-0.5R")
+        elif c <= L:
             self.confirm_dir, self.confirm_time = SHORT, bar.time_key
 
     def _trend_ok(self, bar, direction, quiet=False):
@@ -784,14 +810,37 @@ class SymbolEngine:
                           "(one trade per day)", self.code, direction)
             return
         if self.cfg.only_side != "BOTH" and \
-           (self.cfg.only_side == "CALL") != (direction == LONG):
+                (self.cfg.only_side == "CALL") != (direction == LONG):
             self.log.info("signal %s ignored (only_side=%s)", direction, self.cfg.only_side)
             return
         self.log.info("*** %s ENTRY signal at %s (close %.2f) ***",
                       direction, bar.time_key, bar.close)
+
+        # strike selection: GUI pin overrides; otherwise nearest strike to the
+        # trigger price (H+0.1R for CALL / L-0.1R for PUT)
+        cfg = self.cfg
+        if cfg.option_code:
+            pass  # manual code — used as-is
+        else:
+            if cfg.strike_target is None and self.H is not None and self.R:
+                tgt = (self.H + self.cfg.trigger_frac * self.R if direction == LONG
+                       else self.L - self.cfg.trigger_frac * self.R)
+                cfg = replace(cfg, strike_target=float(tgt))
+                self.log.info("auto strike target %.2f (%s trigger) — nearest "
+                              "strike picked at entry", tgt,
+                              "CALL" if direction == LONG else "PUT")
+            try:
+                opt_code = self.trader.pick_option(self.code, direction,
+                                                   float(bar.close), cfg)
+            except Exception as e:
+                self.log.warning("option resolve failed (%s) — signal SKIPPED, "
+                                 "staying SCANNING for the next trigger", e)
+                return  # never fall back to ATM
+            cfg = replace(cfg, option_code=opt_code)
+
         try:
             pos = self.trader.open_position(self.code, direction, float(bar.close),
-                                            R=self.R, cfg=self.cfg)
+                                            R=self.R, cfg=cfg)
             if pos:
                 self.traded_today = True
         except Exception as e:
@@ -801,12 +850,26 @@ class SymbolEngine:
             return self.disable("entry order not filled in time")
         self.position, self.state = pos, direction
         self.cnt_9 = self.cnt_rng = self.cnt_50 = 0
+        # protection window: fill → fill+31 min (items 1-6 profit-only)
+        self.protection_until = datetime.now() + timedelta(minutes=31)
+        self._gate_logged = set()
+        self._protection_expired = False
+        try:
+            end_et = (self.position["opened_at"] + timedelta(minutes=31)).strftime("%H:%M:%S")
+        except Exception:
+            end_et = self.protection_until.strftime("%H:%M:%S")
+        self.log.info("protection window until %s ET — items 1-6 profit-only "
+                      "(exit price must be > entry), item 7 stop-loss active, "
+                      "manual flatten always OK", end_et)
 
     # --------------------------------- exits ----------------------------------- #
     def _check_underlying_touch(self, sess):
-        """0.4R rule: exit when the STOCK TOUCHES ±0.4R from its price at the
-        option buy. Touch-based: (a) completed bars since the fill (covers
-        touches between polls) + (b) live quote (intrabar touch right now)."""
+        """0.4R rule (item 6, two-sided): exit when the STOCK TOUCHES ±0.4R from
+        its price at the option buy. Touch-based: (a) completed bars since the
+        fill (covers touches between polls) + (b) live quote (intrabar touch).
+        Gated by the protection window like items 2-5."""
+        if self.state not in ("LONG", "SHORT") or self.position is None:
+            return
         cfg, pos = self.cfg, self.position
         if pos is None or cfg.underlying_exit_r <= 0 or not self._rule("r04"):
             return
@@ -840,7 +903,9 @@ class SymbolEngine:
                     hit = px
         if hit is None:
             return
-        self._close("stock touched %.2f vs entry-spot %.2f +/-%.2f (0.4R)" % (hit, spot0, thr))
+        reason = "stock touched %.2f vs entry-spot %.2f +/-%.2f (0.4R)" % (hit, spot0, thr)
+        if self._gate_allows("r04", reason):  # item 6 — gated
+            self._close(reason)
 
     def _rule(self, key):
         return bool(self.gui_rules.get(key, True))
@@ -850,48 +915,116 @@ class SymbolEngine:
         held = self.trader.position_qty(pos["option_code"])
         if held is not None and held <= 0:
             self.log.info("position already closed (take-profit hit?)")
-            return self._after_close()
+            return self._after_close("take-profit hit while monitoring")
         o, c, d = bar.open, bar.close, pos["direction"]
         if d == LONG:
             bear = c < o
             if self._rule("ema21") and bear and c < bar.ema21:
-                return self._close("bearish close below 21EMA")
+                if self._gate_allows("ema21", "bearish close below 21EMA"):
+                    return self._close("bearish close below 21EMA")
             self.cnt_50 = self.cnt_50 + 1 if (bear and c < bar.ma50) else 0
             if self._rule("ma50") and self.cnt_50 >= 2:
-                return self._close("2 bearish closes below 50MA")
+                if self._gate_allows("ma50", "2 bearish closes below 50MA"):
+                    return self._close("2 bearish closes below 50MA")
             if self._rule("ma100") and bear and c < bar.ma100:
-                return self._close("bearish close below 100MA")
+                if self._gate_allows("ma100", "bearish close below 100MA"):
+                    return self._close("bearish close below 100MA")
             self.cnt_9 = self.cnt_9 + 1 if (bear and c < bar.ema9) else 0
             if self._rule("ema9") and self.cnt_9 >= 2:
-                return self._close("2 bearish closes below 9EMA")
+                if self._gate_allows("ema9", "2 bearish closes below 9EMA"):
+                    return self._close("2 bearish closes below 9EMA")
             self.cnt_rng = self.cnt_rng + 1 if (bear and c < self.L) else 0
             if self._rule("range") and self.cnt_rng >= 2:
-                return self._close("2 bearish closes below opening low")
+                return self._close("2 bearish closes below opening low")  # item 7 — never gated
         else:
             bull = c > o
             if self._rule("ema21") and bull and c > bar.ema21:
-                return self._close("bullish close above 21EMA")
+                if self._gate_allows("ema21", "bullish close above 21EMA"):
+                    return self._close("bullish close above 21EMA")
             self.cnt_50 = self.cnt_50 + 1 if (bull and c > bar.ma50) else 0
             if self._rule("ma50") and self.cnt_50 >= 2:
-                return self._close("2 bullish closes above 50MA")
+                if self._gate_allows("ma50", "2 bullish closes above 50MA"):
+                    return self._close("2 bullish closes above 50MA")
             if self._rule("ma100") and bull and c > bar.ma100:
-                return self._close("bullish close above 100MA")
+                if self._gate_allows("ma100", "bullish close above 100MA"):
+                    return self._close("bullish close above 100MA")
             self.cnt_9 = self.cnt_9 + 1 if (bull and c > bar.ema9) else 0
             if self._rule("ema9") and self.cnt_9 >= 2:
-                return self._close("2 bullish closes above 9EMA")
+                if self._gate_allows("ema9", "2 bullish closes above 9EMA"):
+                    return self._close("2 bullish closes above 9EMA")
             self.cnt_rng = self.cnt_rng + 1 if (bull and c > self.H) else 0
             if self._rule("range") and self.cnt_rng >= 2:
-                return self._close("2 bullish closes above opening high")
-
+                return self._close("2 bullish closes above opening high")  # item 7 — never gated
     def _close(self, reason):
         self.log.info("*** EXIT: %s ***", reason)
         try:
             self.trader.close_position(self.position, reason)
         except Exception as e:
             self.log.error("closing failed (%s) — CHECK THE ACCOUNT MANUALLY", e)
-        self._after_close()
+        self._after_close(reason)
+
+    # ── protection window (first 31 min after fill) ──────────────────────
+    def _current_exit_price(self):
+        """Best realizable price now: bid, falling back to last trade."""
+        try:
+            s = self.trader.snapshot(self.position["option_code"])
+            bid, last = float(s["bid_price"]), float(s["last_price"])
+            if bid > 0:
+                return bid
+            if last > 0:
+                return last
+        except Exception:
+            pass
+        return None
+
+    def _log_block_once(self, key, msg):
+        if key not in self._gate_logged:
+            self._gate_logged.add(key)
+            self.log.info(msg)
+
+    def _gate_allows(self, key, reason):
+        """Items 1-6 gate: during the protection window (fill → fill+31 min)
+        they may only realize a PROFIT (current exit price > entry).
+        Break-even → hold & monitor; loss → held (logged once per rule);
+        no live quote → held (logged). Item 7 (range x2), manual flatten
+        and the 12:00 flat bypass this gate entirely."""
+        if self.protection_until is None:
+            return True
+        if datetime.now() >= self.protection_until:
+            if not self._protection_expired:
+                self._protection_expired = True
+                if self.position:
+                    self.log.info("protection window expired — all exits now "
+                                  "apply to profit AND loss")
+            return True
+        pos = self.position or {}
+        entry = float(pos.get("entry_price") or 0)
+        if entry <= 0:
+            return True                      # nothing to measure against
+        px = self._current_exit_price()
+        if px is None:
+            self._log_block_once(key, f"{reason} — HELD (no live option quote; "
+                                      f"window until {self.protection_until_str()} ET)")
+            return False
+        diff = px - entry
+        if diff > 0.005:                     # half-tick tolerance (tick = 0.01)
+            return True                      # 止賺 — allowed
+        if diff >= -0.005:
+            why = f"break-even {px:.2f} == entry — hold & monitor"
+        else:
+            why = f"loss {px:.2f} < entry {entry:.2f}"
+        self._log_block_once(key, f"{reason} — HELD ({why}; window until "
+                                  f"{self.protection_until_str()} ET)")
+        return False
+
+    def protection_until_str(self):
+        try:
+            return (self.position["opened_at"] + timedelta(minutes=31)).strftime("%H:%M:%S")
+        except Exception:
+            return "?"
 
     def _after_close(self, reason=""):
+        self.position = None          # stop touch/exit/TP monitors from re-firing
         self.state = "DONE"
         self.log.info("%s position closed (%s) — DONE, no more entries today",
                       self.code, reason)
