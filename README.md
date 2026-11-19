@@ -1,265 +1,198 @@
-# Futu Opening-Range Options Day-Trading Bot
+# US Options Day-Trading Bot (Futu)
 
-Fully automatic US stock **options** day-trading bot built on the Futu OpenAPI
-(opening-range breakout on the underlying, entries into CALL/PUT options).
-Two files only:
+Fully automatic day-trading bot for US stock options on the Futu API.
+One strategy engine (`main.py`) + Tk control panel (`gui.py`).
 
-| File     | Role |
-|----------|------|
-| `main.py` | Trading engine: strategy, order placement, exits, EOD flat. Also runnable headless via CLI. |
-| `gui.py`  | Tkinter control panel: symbol cart, option chain viewer, START button, live monitor & strategy editor. |
+- Python 3.13.7 via `uv` · `futu-api` 10.12.7208 · FutuOpenD on `127.0.0.1:11111`
+- Paper account: SIMULATE **20574532** (`dry_run=False` — real order flow against simulated fills)
+- REAL account **281756481255606553** — only after 3–5 clean paper sessions; never switched automatically
+- Engine clock is **America/New_York**. Winter (EST): regular session 09:30–16:00 ET = 22:30–04:00 HKT.
 
-> **⚠️ Paper trading only.** The GUI is hardcoded to dry-run + `TrdEnv.SIMULATE`.
-> There is no real-money path in the GUI. Real money is a later, deliberate step.
+This file is the master spec. If code and this file disagree, stop and reconcile — do not trade.
 
----
+## 1. Trading-day timeline (ET)
 
-## Requirements
+| Time | What happens |
+|---|---|
+| 09:30 | Open. Opening range starts collecting **closed** 1-min bars of the underlying. |
+| 09:35 / 09:37 / 09:40 | Range locks (5 / 7 / 10-min setting, **fixed** — never rolling). H, L, R = H−L frozen. |
+| after confirm | Entry armed. Trigger must be strictly **after** the confirm bar (a later bar, not the confirm bar itself). |
+| 09:30–10:30 | Entry window. No new entries after 10:30; open positions keep being managed. |
+| 09:30 + 30 min | Protection window ends (banner prints the exact expiry) → 止蝕 rules 4 / 5 armed, loss-side only. |
+| 12:00 | Hard flat: every open position sold MARKET (rule 8). |
+| 16:00 | Session guard ends the day. |
 
-- macOS (developed on Apple Silicon), Python **3.13.7** via [uv](https://docs.astral.sh/uv/)
-- `futu-api` **10.12.7208** (pinned)
-- **FutuOpenD** gateway running locally at `127.0.0.1:11111`, logged in
-- Futu account with US market access
-- Quote entitlements:
-  - US stocks/ETF: LV3 (free promo)
-  - US options: **OPRA LV1** (required for live option bid/ask; purchased)
-  - 期貨/futures permission may show as enabled but is **unfunded and unused** — do not fund it
+Mid-session GUI restarts are safe: the engine replays the day's 1-min history and reconstructs
+H / L / R and over-extension (proven live 2025-11-18).
 
----
+## 2. Range, confirm, trigger
 
-## Setup
+All signal logic runs on the **underlying's 1-min bars**; option data is used only for contract
+choice and execution.
 
-```bash
-# 1. start FutuOpenD and log in
-# 2. from the project folder:
-uv sync            # or: uv pip install futu-api==10.12.7208
-uv run python -c "import main"   # syntax/engine check
-```
+- **Opening range** = first N closed 1-min bars from 09:30 (N = 5/7/10). Fixed window — applies to
+  the breakout trigger **and** to rule 7 (range-edge stops).
+- **Confirm** is close-basis and sticky: last cross wins, `>=` / `<=` inclusive. An opposite break
+  flips the armed direction (two-bar structure; direction is never locked on the first break).
+- **Trigger** (strictly after confirm):
+  - LONG: bullish candle **and** `high >= H + 0.1R` **and** `close >= (high+low)/2`
+  - SHORT: bearish candle **and** `low <= L − 0.1R` **and** `close <= (high+low)/2`
+- **Over-extension kill**: any candle with `high > H + 0.5R` or `low < L − 0.5R` (strict
+  inequalities) → symbol dead for the rest of the day.
 
-Launch order every trading morning: **FutuOpenD → `uv run gui.py`** (pre-open is ideal).
-Trading **never** starts automatically — you must press ▶ START TRADING.
+## 3. Trend gate
 
----
+A signal only fires if close is beyond **all six** of: 9EMA, 21EMA, 50MA, 100MA, 200EMA, 250MA
+(long: above all; short: below all). Any NaN → gate fails. The GUI label spells out all six names.
 
-## Strategy
+Buy rules combine with AND: breakout and/or MA — if both boxes are ticked, both must hold.
+MA-solo mode waits until the range is locked.
 
-### 1. Opening range (per symbol)
-- Build from the first **N** 1-minute candles after the 09:30 ET open
-  (N = 5 / 7 / 10, or custom 1–30, set per symbol).
-- `H` = range high, `L` = range low, `R = H − L`.
+## 4. Contract selection & entry
 
-### 2. Sticky confirmation
-- LONG: a 1-min **close** above `H`. SHORT: a 1-min **close** below `L` (收穿, close-basis).
-- Intervening candles do **not** reset confirmation.
-- Abort (symbol disabled for the day, over-extension): a close beyond
-  `H + 0.5R` (no LONG) or below `L − 0.5R` (no SHORT).
+- **Strike**: auto target = `H + 1.1R` (LONG → call) / `L − 1.1R` (SHORT → put)
+  (`strike_target_frac = 1.1`), nearest listed strike. A GUI-pinned contract overrides.
+  No ATM fallback; chain fetch failure = skip the signal.
+- **Entry order**: MARKET.
+- **Sizing**: `max(1, floor(budget / (ask × 100)))`, budget default $500/symbol.
+  Fixed-contracts mode uses `contracts` instead — the quote gate still applies.
+- **NEVER BLIND BUY**: no valid two-sided quote (bid/ask missing or ≤ 0) → **no order at all**;
+  the bar is skipped and the engine stays SCANNING (`NoQuoteSkip` — explicitly not a
+  day-blocking failure).
+- One trade per symbol per day.
 
-### 3. Trigger
-- **CALL**: bullish candle (close ≥ mid), `high > H + 0.1R`, `high ≤ H + 0.5R`.
-- **PUT**: exact mirror.
-- CALL vs PUT is always **decided by the market signal**, never chosen by the user.
+### Entry failure ladder
+1. Place fails → probe the order list (`_find_landed_order`): landed → adopt, never re-place.
+2. Verified no order → wait 30 s, retry once.
+3. Second failure, verified no order → stay SCANNING with a 90 s backoff (`_entry_backoff_until`).
+4. Probe itself fails (can't verify) → `EntryUnverifiable` → symbol disabled for the day (fail-safe).
 
-### 4. Buy rules (user-selectable, one or both, AND)
-- `breakout` — confirmation + trigger as above.
-- `ma` — close above **all** of 9EMA / 21EMA / 200EMA / 50MA / 100MA / 250MA → CALL;
-  below all → PUT. NaN indicators are skipped. MA-only mode enters early.
-- Both unticked = entries paused for that symbol. Exits keep running.
+## 5. Exits — domain table (FROZEN)
 
-### 5. Order placement & sizing
-- Contract count: `max(1, floor(budget / (ask × 100)))`.
-- Pre-trade estimate line: `≈N CALL @ x.xx | ≈N PUT @ y.yy`
-  (falls back to last price with "(last, no live ask)" when there is no live ask).
-- Entry: LIMIT at ~mid × 1.03 capped at ask; MARKET fallback.
-- Proof line logged at every entry: `budget 500.00 / (2.50×100) → 2 contract(s)`.
-- A resting TP limit order is placed at `fill × (1 + tp_pct)`.
-- Strike: user-pinned, otherwise ATM at entry time. Expiry: user-pinned.
+Client classification, final. 止賺 = take-profit (profit-only, at all times). 止蝕 = stop-loss
+(loss-only, dormant during the protection window unless noted). Rule 8 applies to both and is
+never gated.
 
-### 6. Exits (any one fires; each individually toggleable per symbol)
-- TP limit at `fill × (1 + tp_pct)`
-- 2 bearish closes < 9EMA
-- 1 bearish close < 21EMA
-- 2 bearish closes < 50MA
-- 1 bearish close < 100MA
-- 2 closes beyond the range boundary (mirrored for SHORT)
-- Underlying touching ±0.4R from entry spot (touch-based, polled)
-- **12:00 ET hard flat** — everything closed at market, no exceptions
-
-### 7. One trade per symbol per day
-After a symbol's position closes (TP, any exit rule, ±0.4R touch, manual flatten,
-or 12:00 flat), the engine is **DONE** for the day — a later re-trigger is ignored
-and logged. A failed/unfilled entry does not burn the day.
-
-### 8. Daily timeline
-
-| Time (ET)  | Time (HKT, Nov≈EST) | What happens |
-|------------|---------------------|--------------|
-| pre-open   | ~21:00–22:30        | Launch GUI, build trade list, refine rows, edit strategies |
-| 09:30      | 22:30               | Open; opening range starts forming |
-| +N minutes | —                   | Range locked; signals armed |
-| 09:30–10:30| 22:30–23:30         | **Entries allowed** (cutoff hard-enforced) |
-| after 10:30| —                   | No new entries; exits still manage open positions |
-| 12:00      | 01:00               | **Hard flat** — all positions market-closed |
-| 12:05      | 01:05               | Session end; weekend → idle |
-
----
-
-## GUI guide
-
-### Before START — trade list panel
-- Top bar ▶ **START TRADING** is always visible.
-- Build the list: pick underlying (editable combobox, ~58 preloaded US names),
-  set Budget $, Range (5/7/10/custom), expiry from the list, then:
-  - **Click a strike** in the chain table to pin it → estimate pins to that strike.
-  - **Click the same strike again** to deselect → back to ATM (resolved at entry).
-  - The nearest-strike row is highlighted orange (ATM marker, not a selection).
-- TP is a radio ladder **18 / 28 / 38 / 48 / 58 / 68 / 78 / 88 / 98** + Custom % (1–500 validated).
-- 7 exit checkboxes + 2 buy-rule checkboxes per row.
-- **ADD TO TRADE LIST** appends the row (duplicate symbol rejected).
-- **Click any row** to reload its full settings into the panel — including switching
-  the symbol, expiry list, chain table, and pinned strike back to that row.
-  Edit, then **↺ UPDATE SELECTED ROW** to save all fields (budget, range, TP,
-  buy rules, exits, **expiry, strike**) back into the list row.
-- Pre-open you can also click monitor rows and edit strategy before the bell.
-
-### Chain table
-- Columns: Strike | Call bid/ask | Put bid/ask. ATM row highlighted.
-- Auto-refreshes every 30 s while displayed (cache-aware — see rate limits below).
-- Pre-open: options have **no pre-market**, so bid/ask show 0.00 — last price fills in
-  and the estimate falls back with "(last, no live ask)". The engine re-quotes at entry.
-
-### After START — live monitor
-- Left: all running engines (Sym / State / Dir / Option / Qty / Entry / TP / Bid / Ask / P&L / Stock).
-- Click a row → full strategy editor (right panel):
-  - Budget / TP / buy rules: **always applied live**.
-  - Range: only before the range locks (`H` is None); afterwards kept.
-  - Expiry / strike: only before the engine's first entry.
-  - Editing TP% does **not** re-price an already-resting TP order — use the
-    manual limit-sell row if you need to change a live TP.
-  - Exit checkboxes toggle instantly.
-  - Both buy rules unticked = pause new entries for that engine.
-- **FLATTEN ALL** / **FLATTEN SELECTED** market-close positions immediately.
-- **＋ ADD SYMBOL**: identical setup panel in a popup; ADD while trading spawns the
-  engine immediately (catches up its range from history, no retro-entry, honors the
-  10:30 cutoff and 12:00 flat, 7/7 exits ON, live-editable).
-
----
-
-## Paper vs real trading
-
-| Mode | Where | What it does |
-|------|-------|--------------|
-| Dry run (default, GUI) | `gui.py` | Full pipeline, simulated fills locally, **no orders reach Futu** |
-| Paper orders | `uv run main.py --no-dry-run` | Real orders sent to the Futu **SIMULATE** account |
-| Real money | not exposed in GUI | Requires REAL env config — deliberately not enabled yet |
-
-Run at least 2–4 weeks of paper trading before considering real money.
-
----
-
-## CLI reference
-
-```bash
-uv run main.py                          # dry run, default symbols AAPL,TSLA,NVDA
-uv run main.py --no-dry-run             # real orders → SIMULATE account
-uv run main.py --list-expiries AAPL     # show available option expiries
-uv run main.py --symbols AAPL,TSLA \
-               --tp 0.28 --budget 500 \
-               --expiry 2026-11-14      # or --expiry 0 = nearest
-               --strike-offset 1 \
-               --option-code US.AMZN261113C272500 \
-               --only-side BOTH
-```
-
----
-
-## Configuration defaults (`main.py` Config)
-
-| Field | Default | Field | Default |
+| # | Rule | Domain | First 30 min |
 |---|---|---|---|
-| host / port | 127.0.0.1 / 11111 | tp_pct | 0.18 |
-| trd_env | SIMULATE | underlying_exit_r | 0.4 |
-| dry_run | True | buy_rule_breakout / ma | True / True |
-| symbols | AAPL, TSLA, NVDA | ema_fast/mid/slow | 9 / 21 / 200 |
-| opening_minutes | 5 | ma1/ma2/ma3 | 50 / 100 / 250 |
-| trigger_frac | 0.10 | contracts | 1 |
-| abort_frac | 0.50 | budget_per_symbol | 0.0 |
-| option_data_source | futu | expiry_pick | 0 |
-| strike_offset | 0 | strike_target | None |
-| only_side | BOTH | max_order_wait_sec | 90 |
-| dry_run_fill_price | 1.0 | max_premium | 0.0 |
-| poll_sec | 10 | live_window_min | 5 |
-| allow_reentry | False | entry_cutoff_hhmm | "10:30" |
-| eod_flat_hhmm | "12:00" | session_end | "12:05" |
-| heartbeat_min | 5 | | |
+| 1 | TP hit — resting SELL limit at `_tick_round(entry × (1 + tp%))` | 止賺 | always live |
+| 2 | 2 cumulative closes vs 9EMA | 止賺 | counts in-window; fires only in profit |
+| 3 | close vs 21EMA | 止賺 | fires only in profit |
+| 4 | 2 cumulative closes vs 50MA | 止蝕 | counter **frozen**; counting starts minute 31 |
+| 4a | close vs 30MA | 止賺 | fires only in profit |
+| 5 | close vs 100MA | 止蝕 | dormant |
+| 6 | 0.4R touch | 止賺 | fires only in profit |
+| 7 | 2 cumulative closes vs opening-range edge | 止蝕 | **window-exempt** — counts from minute 0, fires loss-side only, never takes profit |
+| 8 | Manual FLATTEN / LIMIT; 12:00 hard flat | both | never gated |
 
----
+Notes:
 
-## Data feeds, rate limits & known behaviors
+- All counts are **cumulative** (no consecutive requirement). Re-arm guard: any tick back across
+  the 9EMA / 50MA / range edge resets that counter — needs 2 fresh closes.
+- Within 0.005 of the level counts as break-even → HELD, no fire.
+- 止賺 never fires at a loss; 止蝕 never fires at a profit. Rule 7 is the only 止蝕 rule allowed to
+  act inside the window, and only on the loss side.
+- Rule 1 is implemented by the resting TP limit. Rule 6 (0.4R touch) — implementation location in
+  `check_exit` to be confirmed before relying on it (see §12).
 
-- **Option chain quotes**: `get_option_chain` returns zero bid/ask unless each
-  contract is subscribed. The GUI overlays `get_market_snapshot` quotes
-  (batched 200 codes/call) onto the chain — mid-session quotes are real.
-- **Rate limits** (~10 option requests / 30 s): expiries are cached per symbol for
-  the session; chains are cached per (symbol, expiry) with a 60 s TTL; on a quota
-  error the GUI falls back to cached quotes with a log line instead of failing.
-- **OCC codes**: Futu rejects 8-digit padded strikes. The bot converts to Futu
-  dialect automatically: `US.AMZN261113C272500` (strike × 1000, unpadded).
-- **No option pre-market**: pre-open bid/ask are legitimately 0.00.
-- Futures permission on the account is unused and must stay unfunded.
-- Options trading never permission-gates *ordering* — quotes depth is what the
-  entitlements control.
+## 6. TP management
 
----
+- On fill: resting SELL limit at the tick-rounded `entry × (1 + tp%)`, quantity = contracts held.
+- Changing tp% mid-trade (GUI APPLY) takes effect **immediately**: old order cancelled, new one
+  re-placed at the recomputed price (log: `TP re-armed @ x.xx`). If the TP filled during the
+  re-arm, the GUI reports it instead of double-selling.
 
-## Troubleshooting
+## 7. Config reference
 
-**Console shows `Disconnected ... reason=CallClose` when quitting** — harmless.
-If it appears while the app is running and quotes die: restart FutuOpenD, then the GUI.
+| Field | Default | Meaning |
+|---|---|---|
+| `tp_pct` | per GUI row | take-profit fraction, e.g. 0.18 = +18% on premium |
+| `budget_per_symbol` | 500 | sizing budget per symbol |
+| `contracts` | — | fixed-contracts mode sizing |
+| `strike_target_frac` | 1.1 | strike target as R offset from the range edge |
+| `max_premium` | 0.0 | optional "filled above $x → instant reverse" fuse; **0 = off — keep off** |
+| `max_order_wait_sec` | — | entry fill wait before cancel/probe |
 
-**Chain load failed / quota errors** — built-in caching should prevent these; if one
-slips through, wait ~30 s and reload.
+(Remaining fields: see the `Config` block in `main.py` — values to be transcribed after review.)
 
-**A stale SIMULATE order won't go away** — cancel via OpenD:
+## 8. GUI
 
-```python
-from futu import OpenSecTradeContext, TrdMarket, TrdEnv, ModifyOrderOp
-ctx = OpenSecTradeContext(host="127.0.0.1", port=11111, filter_trdmarket=TrdMarket.US)
-ctx.modify_order(ModifyOrderOp.CANCEL, order_id="XXXXXXXX",   # your order id
-                 qty=0, price=0,
-                 trd_env=TrdEnv.SIMULATE, acc_id=YOUR_SIM_ACC_ID)
-```
+- One row per symbol; tp% and budget editable; APPLY pushes changes (TP re-arm included).
+- Exit checkboxes labelled per rule ("2 closes vs 9EMA (cumulative)", "2 catches 50MA
+  (cumulative)", …).
+- FLATTEN and manual LIMIT are never window-gated; LIMIT cancels the resting TP first, then works
+  the order; fill detected via position → 0. Manual limit orders adopt the engine's TP slot so the
+  poll keeps managing them.
+- **Rows do not persist across restarts** (known gap) — re-add manually after any restart.
 
-**Monitor row won't update / strange merge bugs** — this project has a history of
-duplicate function definitions after edits (Python silently keeps the *last* `def`).
-Check with `grep -n "def FUNCTION_NAME" gui.py` — each must appear exactly once.
-
-**Syntax check after any edit:**
+## 9. Runbook
 
 ```bash
-uv run python -c "import ast; ast.parse(open('gui.py').read())"
-uv run python -c "import main"
+# pre-flight cleanup (one-off, 2025-11-19 — Nov 18 orphaned positions)
+uv run python cleanup_paper.py     # whitelist legs; prints plan; type CLOSE to execute
+
+# launch — tee so restarts append and engine banners land in the log
+caffeinate -i uv run gui.py 2>&1 | tee -a logs/session_$(date +%Y%m%d).log
 ```
 
----
-
-## Project layout
+Launch checklist: rows re-added (11, incl. INTC & BABA) · engine TP banners checked line-by-line ·
+entry cutoff shows 10:30 (a 12:00 there is wrong; 12:00 belongs to hard flat only) · protection
+banner present, expected shape:
 
 ```
-freelance/
-├── main.py      # engine: Config, data fetch, indicators, SymbolEngine, Trader, CLI
-├── gui.py       # Tk panel: setup frame, cart, chain viewer, monitor, ADD popup
-└── pyproject.toml
+protection window until HH:MM:SS ET — 止蝕 rules (50MA×2 / 100MA) dormant; Range×2 exempt — loss-side from minute 0; 止賺 rules profit-only; manual/12:00 always OK
 ```
 
----
+Post-session sweep:
 
-## Roadmap
+```bash
+grep -E "entry skipped|NEVER BLIND BUY|probing|adopt|retry once|unverifiable|re-armed|protection window" logs/session_YYYYMMDD.log
+```
 
-- [ ] OCC daily-file loader → full universe of optionable US stocks (replaces hardcoded list)
-- [ ] Real-money checklist + REAL-env switch (after paper-trading weeks look good)
-- [ ] Optional per-symbol max loss / daily stop
+## 10. Known quirks & lessons
 
----
+- SIMULATE fills take 8–12 s and may fill mid-bar; one observed fill **below** bid
+  (TSLA 1.67 vs 1.78) — Futu quirk, do not code around it.
+- This build has no `cancel_order` → `modify_order(ModifyOrderOp.CANCEL)` fallback.
+- ~10 option-data requests / 30 s — chain snapshots are cached.
+- An order rejected while the market is closed reports a misleading "price precision" error —
+  check the clock first.
+- **Orphan lesson (Nov 18)**: orphaned option positions merge into net qty, so the engine sells the
+  wrong count on TP (NFLX sold 11 vs 5 owned). Never run the engine on a chain with orphans —
+  clean up first.
+- macOS IMK mach-port errors and OpenD `open_context_base.py:411` connect lines are harmless noise.
 
-*Educational tool. Options carry substantial risk of loss. Past paper results say
-nothing about future performance. The author is not responsible for trading losses.*
+## 11. Glossary (plain language)
+
+- **Quote** — the live price menu for a contract: what buyers offer and sellers demand.
+- **Bid / Ask** — best price a buyer will pay / a seller will accept, per contract.
+- **Spread** — ask − bid; wide spread = expensive to cross.
+- **Two-sided quote** — both bid and ask present and > 0; required before any entry.
+- **Fill** — the order actually executed, at a price that may differ from the quote you saw.
+- **Slippage** — difference between expected and actual fill price.
+- **Premium** — the option's own price; ×100 per contract for notional.
+- **R** — opening-range size (H − L); all trigger/stop offsets are multiples of R.
+- **ITM / exercise** — an in-the-money long option at expiry can auto-convert into a stock
+  position (how the Nov 18 orphans became stock).
+
+## 12. Verification checklist
+
+```bash
+uv run python -c "import ast; ast.parse(open('main.py').read()); print('ok')"
+uv run python -c "import ast; ast.parse(open('gui.py').read()); print('ok')"
+grep -c "NoQuoteSkip" main.py        # 3
+grep -c "exempt_window" main.py      # 4
+grep -c "_sl_counting_open" main.py  # 3
+grep -c "_loss_allows(" main.py      # 6
+grep -c "_gate_allows(" main.py      # 7
+grep -n "cutoff" main.py             # entry cutoff 10:30
+grep -n "0\.4" main.py               # rule 6 (0.4R touch) wiring — locate & confirm
+```
+
+Each of these defs must appear exactly once:
+`check_exit _gate_allows _loss_allows _sl_counting_open _log_block_once _current_exit_price place_entry _find_landed_order add_indicators _tick_round _trend_ok`
+
+## 13. Version note
+
+Nov 16 / Nov 18 paper P/L came from the **0.1R strike-pick era** (target at the range edge +
+0.1R). The current build targets **1.1R** — do not compare P/L across the two versions.
