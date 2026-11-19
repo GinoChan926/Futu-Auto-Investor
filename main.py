@@ -90,7 +90,7 @@ class Config:
     tp_pct: float = 0.18                       # TP on fill price; --tp overrides (0.18/0.28/.../0.98)
     underlying_exit_r: float = 0.4             # exit when stock TOUCHES ±0.4R vs price at option buy (0 = off)
     buy_rule_breakout: bool = True             # entry rule 1: breakout confirm + trigger candle
-    buy_rule_ma: bool = True                   # entry rule 2: close above/below ALL six MAs
+    buy_rule_ma: bool = True                   # entry rule 2: close above/below all of 9EMA 21EMA 50MA 100MA 200EMA 250MA
     ema_fast: int = 9
     ema_mid: int = 21
     ema_slow: int = 200
@@ -175,6 +175,7 @@ def add_indicators(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     out["ema9"]   = c.ewm(span=cfg.ema_fast, adjust=False).mean()
     out["ema21"]  = c.ewm(span=cfg.ema_mid,  adjust=False).mean()
     out["ema200"] = c.ewm(span=cfg.ema_slow, adjust=False).mean()
+    out["ma30"]   = c.rolling(30).mean()
     out["ma50"]   = c.rolling(cfg.ma1).mean()
     out["ma100"]  = c.rolling(cfg.ma2).mean()
     out["ma250"]  = c.rolling(cfg.ma3).mean()
@@ -238,6 +239,13 @@ class YOptionData:
         self.log.info("option pick: %s | %s %s K=%s (spot %.2f, offset %+d)",
                       code, expiry, want, row["strike"], spot, cfg.strike_offset)
         return code
+class NoQuoteSkip(Exception):
+    """No valid two-sided quote at entry — NEVER BLIND BUY ruling: skip this
+    signal bar and stay SCANNING. NOT a day-blocking failure."""
+
+class EntryUnverifiable(Exception):
+    """Order state could not be verified after a place error — fail-safe:
+    caller must block the symbol for the day (a landed order may exist)."""
 
 
 # --------------------------------------------------------------------------- #
@@ -417,6 +425,69 @@ class Trader:
         self.log.info("order placed: %s %s x%s @ %s id=%s", side, code, qty, price, oid)
         return oid
 
+    def _find_landed_order(self, code, side, qty):
+        """Probe today's order list for an order that landed despite a place
+        error. Returns order_id (adopt it), "" (verified nothing landed —
+        safe to retry), or None (probe unavailable — do NOT retry, fail-safe).
+        order_list_query returns today's orders only; one-trade-per-day plus
+        no manual account touching makes code+side+qty unique for entries."""
+        try:
+            ret, df = self.tc.order_list_query(trd_env=self.cfg.trd_env, **self._akk())
+        except Exception as e:
+            self.log.warning("order-list probe failed: %s", e)
+            return None
+        if ret != RET_OK:
+            return None
+        if df is None or df.empty:
+            return ""                # clean — no orders today at all
+        want_side = str(side).split(".")[-1].upper()
+        for _, r in df.iterrows():
+            try:
+                if str(r.get("code")) != code:
+                    continue
+                if str(r.get("trd_side")).split(".")[-1].upper() != want_side:
+                    continue
+                if int(r.get("qty", -1)) != int(qty):
+                    continue
+                st = str(r.get("order_status", "")).upper()
+                if "REJECT" in st or "CANCEL" in st:
+                    continue        # dead order — treat as not landed
+            except Exception:
+                continue
+            return r.get("order_id")
+        return ""
+
+    def place_entry(self, code, side, qty, price, otype=OrderType.NORMAL, remark="ob-entry"):
+        """Entry-only guarded retry. Fail path: probe -> adopt landed order /
+        retry once after 30s / raise EntryUnverifiable (probe dead — caller
+        blocks the day) / raise RuntimeError (verified nothing landed —
+        caller stays SCANNING and retries on the next signal)."""
+        try:
+            return self.place(code, side, qty, price, otype=otype, remark=remark)
+        except Exception as e:
+            self.log.warning("entry place failed (%s) — probing for a landed order", e)
+        landed = self._find_landed_order(code, side, qty)
+        if landed:
+            self.log.warning("order landed despite place error — adopting id=%s (no re-place)", landed)
+            return landed
+        if landed is None:
+            self.log.error("order state unverifiable — NOT retrying (fail-safe)")
+            raise EntryUnverifiable("place failed and order-list probe unavailable")
+        self.log.warning("verified no order landed — transient gateway error, retry once in 30s")
+        time.sleep(30)
+        try:
+            return self.place(code, side, qty, price, otype=otype, remark=remark)
+        except Exception as e2:
+            self.log.warning("retry place failed (%s) — probing again", e2)
+        landed = self._find_landed_order(code, side, qty)
+        if landed:
+            self.log.warning("retry landed despite place error — adopting id=%s", landed)
+            return landed
+        if landed is None:
+            self.log.error("order state unverifiable after retry — fail-safe")
+            raise EntryUnverifiable("retry failed and order-list probe unavailable")
+        raise RuntimeError("entry place failed twice — verified no order landed")
+
     def wait_filled(self, oid, timeout, expect_px=None):
         if self.cfg.dry_run:
             time.sleep(0.2)
@@ -427,10 +498,33 @@ class Trader:
             if ret == RET_OK and len(df):
                 row = df[df["order_id"] == oid]
                 if len(row):
-                    r = row.iloc[0]
-                    st = r["order_status"]
+                    try:
+                        r = row.iloc[0]
+                        st = r["order_status"]
+                    except Exception as e:
+                        self.log.warning("order_list_query shape unexpected (%s); cols=%s",
+                                         e, list(df.columns))
+                        time.sleep(2)
+                        continue
                     if _same(st, OrderStatus.FILLED_ALL):
-                        return True, float(r["filled_avg_price"])
+                        # fill-price column name varies across builds/SIMULATE —
+                        # probe known names, skip None/NaN/0, fall back to expect_px
+                        px = 0.0
+                        for col in ("dealt_avg_price", "filled_avg_price", "fill_avg_price",
+                                    "avg_price", "filled_price", "fill_price"):
+                            if col in df.columns:
+                                try:
+                                    v = float(r[col])
+                                except (TypeError, ValueError):
+                                    continue
+                                if v == v and v > 0:  # not NaN, not zero
+                                    px = v
+                                    break
+                        if px <= 0 and expect_px and float(expect_px) > 0:
+                            px = float(expect_px)
+                            self.log.info("order %s: no fill-price column — using expected %.2f",
+                                          oid, px)
+                        return True, px
                     if _same(st, OrderStatus.CANCELLED_ALL) or _same(st, OrderStatus.FAILED):
                         self.log.warning("order %s ended as %s", oid, st)
                         return False, None
@@ -488,25 +582,30 @@ class Trader:
         else:
             opt_code = self.pick_option(stock_code, direction, spot, cfg)
 
-        # 2) option quotes → budget sizing (needs OPRA LV1)
-        n = int(cfg.contracts)
+        # 2) option quotes → sizing. NEVER BLIND BUY (ruling): without a
+        # valid two-sided quote we do not place the order at all — skip
+        # this bar, stay SCANNING; the sticky confirm re-fires on the next
+        # qualifying candle once quotes are back.
         bid = ask = 0.0
         try:
             s = self.snapshot(opt_code)
             bid, ask = float(s["bid_price"]), float(s["ask_price"])
         except Exception as e:
-            self.log.warning("option snapshot failed (%s) — sizing falls back "
-                             "to cfg.contracts=%d", e, n)
-
-        if bid > 0 and ask > 0 and cfg.budget_per_symbol > 0:
+            self.log.warning("option snapshot failed (%s)", e)
+        if bid <= 0 or ask <= 0:
+            raise NoQuoteSkip(f"no valid option quote (bid {bid:.2f} / ask {ask:.2f}) "
+                              f"for {opt_code}")
+        if cfg.budget_per_symbol > 0:
             n = max(1, int(cfg.budget_per_symbol // (ask * 100)))
             self.log.info("budget %.2f / (%.2f×100) → %d contract(s)",
                           cfg.budget_per_symbol, ask, n)
+        else:
+            n = int(cfg.contracts)
 
         # 3) entry: MARKET immediately (spec: 確認後立刻以市價買入)
         self.log.info("entry MARKET x%d (bid %.2f / ask %.2f)", n, bid, ask)
         entry = None
-        oid = self.place(opt_code, TrdSide.BUY, n, 0.0,
+        oid = self.place_entry(opt_code, TrdSide.BUY, n, 0.0,
                          otype=OrderType.MARKET, remark="ob-entry")
         ok, avg = self.wait_filled(oid, cfg.max_order_wait_sec)
         if not ok:
@@ -634,6 +733,8 @@ class SymbolEngine:
         self.range_end = None
         self.confirm_dir, self.confirm_time = None, None
         self.cnt_9 = self.cnt_rng = self.cnt_50 = 0
+        self._rule_prev = None
+        self._entry_backoff_until = None
         self.position = None
         self.state = "SCANNING"          # SCANNING / LONG / SHORT / DONE
         self.last_bar = pd.Timestamp.min
@@ -643,7 +744,7 @@ class SymbolEngine:
         self._range_bars = 0
         self.gui_rules = {}
         self.traded_today = False   # one trade per symbol per day
-        self.protection_until = None     # protection-window end (fill+31 min)
+        self.protection_until = None     # protection-window end (fill+30 min)
         self._gate_logged = set()        # rules already logged as HELD this window
         self._protection_expired = False
         self._lock_logged = False
@@ -805,6 +906,10 @@ class SymbolEngine:
         return ok
 
     def _enter(self, direction, bar):
+        if getattr(self, "_entry_backoff_until", None) is not None:
+            if datetime.now() < self._entry_backoff_until:
+                return None              # recent entry failure — cooling down
+            self._entry_backoff_until = None
         if self.traded_today:
             self.log.info("%s %s signal ignored — already traded today "
                           "(one trade per day)", self.code, direction)
@@ -843,31 +948,39 @@ class SymbolEngine:
                                             R=self.R, cfg=cfg)
             if pos:
                 self.traded_today = True
+        except NoQuoteSkip as e:
+            self.log.info("entry skipped: %s — staying SCANNING for the next signal bar", e)
+            return None
+        except EntryUnverifiable as e:
+            self.log.error("entry failed: %s — symbol blocked for today (fail-safe)", e)
+            return self.disable("entry unverifiable")
         except Exception as e:
-            self.log.error("entry failed: %s", e)
-            return self.disable("entry error")
+            self.log.error("entry failed: %s — staying SCANNING, next signal retries", e)
+            self._entry_backoff_until = datetime.now() + timedelta(seconds=90)
+            return None
         if pos is None:
             return self.disable("entry order not filled in time")
         self.position, self.state = pos, direction
         self.cnt_9 = self.cnt_rng = self.cnt_50 = 0
-        # protection window: fill → fill+31 min (items 1-6 profit-only)
-        self.protection_until = datetime.now() + timedelta(minutes=31)
+        self._rule_prev = None
+        # protection window: fill → fill+30 min — 止蝕 rules dormant (see _loss_allows)
+        self.protection_until = datetime.now() + timedelta(minutes=30)
         self._gate_logged = set()
         self._protection_expired = False
         try:
-            end_et = (self.position["opened_at"] + timedelta(minutes=31)).strftime("%H:%M:%S")
+            end_et = (self.position["opened_at"] + timedelta(minutes=30)).strftime("%H:%M:%S")
         except Exception:
             end_et = self.protection_until.strftime("%H:%M:%S")
-        self.log.info("protection window until %s ET — items 1-6 profit-only "
-                      "(exit price must be > entry), item 7 stop-loss active, "
-                      "manual flatten always OK", end_et)
+        self.log.info("protection window until %s ET — 止蝕 rules (50MA×2 / "
+                      "100MA) dormant; Range×2 exempt — loss-side from minute 0; 止賺 rules profit-only; "
+                      "manual/12:00 always OK", end_et)
 
     # --------------------------------- exits ----------------------------------- #
     def _check_underlying_touch(self, sess):
         """0.4R rule (item 6, two-sided): exit when the STOCK TOUCHES ±0.4R from
         its price at the option buy. Touch-based: (a) completed bars since the
         fill (covers touches between polls) + (b) live quote (intrabar touch).
-        Gated by the protection window like items 2-5."""
+        止賺 rule: profit-only at all times (see _gate_allows — no window component)."""
         if self.state not in ("LONG", "SHORT") or self.position is None:
             return
         cfg, pos = self.cfg, self.position
@@ -917,44 +1030,92 @@ class SymbolEngine:
             self.log.info("position already closed (take-profit hit?)")
             return self._after_close("take-profit hit while monitoring")
         o, c, d = bar.open, bar.close, pos["direction"]
+
+        # Re-arm guard (edge fix): count-rules (9EMA x2 / 50MA x2 / Range x2)
+        # only trust closes gathered while the rule stays ticked. Any tick
+        # change clears that rule's counter, so un-tick + re-tick
+        # mid-position starts from zero — no stale-count immediate fire.
+        cur = {k: self._rule(k) for k in ("ema9", "ma50", "range")}
+        prev = getattr(self, "_rule_prev", None)
+        if prev is None:
+            self._rule_prev = cur
+        else:
+            for k in ("ema9", "ma50", "range"):
+                if cur[k] != prev[k]:
+                    if k == "ema9":
+                        self.cnt_9 = 0
+                    elif k == "ma50":
+                        self.cnt_50 = 0
+                    else:
+                        self.cnt_rng = 0
+                    self.log.info(f"{k} rule re-armed — counter reset, needs 2 fresh closes")
+            self._rule_prev = cur
+
+        # Exit domains (client sheet): 止賺 = profit-only at ALL times
+        # (2: 9EMA×2, 3: 21EMA, 4a: 30MA, 6: 0.4R — _gate_allows);
+        # 止蝕 = dormant during the 30-min window, loss-only after
+        # (4: 50MA×2, 5: 100MA, 7: Range×2 — _loss_allows);
+        # 8 manual/12:00 bypass both.
         if d == LONG:
             bear = c < o
             if self._rule("ema21") and bear and c < bar.ema21:
                 if self._gate_allows("ema21", "bearish close below 21EMA"):
                     return self._close("bearish close below 21EMA")
-            self.cnt_50 = self.cnt_50 + 1 if (bear and c < bar.ma50) else 0
+            # rule 4 — 止蝕: counting frozen in-window (starts minute 31); fires loss-side
+            if self._rule("ma50") and bear and c < bar.ma50 and self._sl_counting_open():
+                self.cnt_50 += 1
             if self._rule("ma50") and self.cnt_50 >= 2:
-                if self._gate_allows("ma50", "2 bearish closes below 50MA"):
+                if self._loss_allows("ma50", "2 bearish closes below 50MA"):
                     return self._close("2 bearish closes below 50MA")
+            # rule 5 — 止蝕
             if self._rule("ma100") and bear and c < bar.ma100:
-                if self._gate_allows("ma100", "bearish close below 100MA"):
+                if self._loss_allows("ma100", "bearish close below 100MA"):
                     return self._close("bearish close below 100MA")
-            self.cnt_9 = self.cnt_9 + 1 if (bear and c < bar.ema9) else 0
+            # rule 4a — 止賺
+            if self._rule("ma30") and bear and c < bar.ma30:
+                if self._gate_allows("ma30", "bearish close below 30MA"):
+                    return self._close("bearish close below 30MA")
+            # rule 2 — 止賺, cumulative
+            if self._rule("ema9") and bear and c < bar.ema9:
+                self.cnt_9 += 1
             if self._rule("ema9") and self.cnt_9 >= 2:
                 if self._gate_allows("ema9", "2 bearish closes below 9EMA"):
                     return self._close("2 bearish closes below 9EMA")
-            self.cnt_rng = self.cnt_rng + 1 if (bear and c < self.L) else 0
+            # item 7 — 止蝕, CUMULATIVE vs the FIXED 5/7/10-min opening range
+            # (09:30–09:35/37/40, locked at open, never rolling). Counts
+            # EXEMPT from the window (final ruling): counts + fires loss-side from minute 0; never takes profit.
+            if self._rule("range") and bear and c < self.L:
+                self.cnt_rng += 1
             if self._rule("range") and self.cnt_rng >= 2:
-                return self._close("2 bearish closes below opening low")  # item 7 — never gated
+                if self._loss_allows("range", "2 bearish closes below opening low", exempt_window=True):
+                    return self._close("2 bearish closes below opening low")
         else:
             bull = c > o
             if self._rule("ema21") and bull and c > bar.ema21:
                 if self._gate_allows("ema21", "bullish close above 21EMA"):
                     return self._close("bullish close above 21EMA")
-            self.cnt_50 = self.cnt_50 + 1 if (bull and c > bar.ma50) else 0
+            if self._rule("ma50") and bull and c > bar.ma50 and self._sl_counting_open():
+                self.cnt_50 += 1
             if self._rule("ma50") and self.cnt_50 >= 2:
-                if self._gate_allows("ma50", "2 bullish closes above 50MA"):
+                if self._loss_allows("ma50", "2 bullish closes above 50MA"):
                     return self._close("2 bullish closes above 50MA")
             if self._rule("ma100") and bull and c > bar.ma100:
-                if self._gate_allows("ma100", "bullish close above 100MA"):
+                if self._loss_allows("ma100", "bullish close above 100MA"):
                     return self._close("bullish close above 100MA")
-            self.cnt_9 = self.cnt_9 + 1 if (bull and c > bar.ema9) else 0
+            if self._rule("ma30") and bull and c > bar.ma30:
+                if self._gate_allows("ma30", "bullish close above 30MA"):
+                    return self._close("bullish close above 30MA")
+            if self._rule("ema9") and bull and c > bar.ema9:
+                self.cnt_9 += 1
             if self._rule("ema9") and self.cnt_9 >= 2:
                 if self._gate_allows("ema9", "2 bullish closes above 9EMA"):
                     return self._close("2 bullish closes above 9EMA")
-            self.cnt_rng = self.cnt_rng + 1 if (bull and c > self.H) else 0
+            if self._rule("range") and bull and c > self.H:
+                self.cnt_rng += 1
             if self._rule("range") and self.cnt_rng >= 2:
-                return self._close("2 bullish closes above opening high")  # item 7 — never gated
+                if self._loss_allows("range", "2 bullish closes above opening high", exempt_window=True):
+                    return self._close("2 bullish closes above opening high")
+
     def _close(self, reason):
         self.log.info("*** EXIT: %s ***", reason)
         try:
@@ -963,7 +1124,7 @@ class SymbolEngine:
             self.log.error("closing failed (%s) — CHECK THE ACCOUNT MANUALLY", e)
         self._after_close(reason)
 
-    # ── protection window (first 31 min after fill) ──────────────────────
+    # ── protection window (first 30 min after fill) ──────────────────────
     def _current_exit_price(self):
         """Best realizable price now: bid, falling back to last trade."""
         try:
@@ -983,43 +1144,76 @@ class SymbolEngine:
             self.log.info(msg)
 
     def _gate_allows(self, key, reason):
-        """Items 1-6 gate: during the protection window (fill → fill+31 min)
-        they may only realize a PROFIT (current exit price > entry).
-        Break-even → hold & monitor; loss → held (logged once per rule);
-        no live quote → held (logged). Item 7 (range x2), manual flatten
-        and the 12:00 flat bypass this gate entirely."""
-        if self.protection_until is None:
-            return True
-        if datetime.now() >= self.protection_until:
+        """止賺 rules (2: 9EMA×2, 3: 21EMA, 4a: 30MA, 6: 0.4R touch — TP
+        rule 1 is structural profit-only). At ALL times (no window component
+        any more) they may only realize a PROFIT: exit price > entry → fire;
+        break-even → hold & monitor; loss → held (logged once per rule);
+        no live quote → held (logged). Counters keep counting while held."""
+        pos = self.position or {}
+        entry = float(pos.get("entry_price") or 0)
+        if entry <= 0:
+            return True  # nothing to measure against
+        px = self._current_exit_price()
+        if px is None:
+            self._log_block_once(key, f"{reason} — HELD (no live option quote)")
+            return False
+        diff = px - entry
+        if diff > 0.005:  # half-tick tolerance (tick = 0.01)
+            return True  # 止賺 — allowed
+        if diff >= -0.005:
+            why = f"break-even {px:.2f} == entry — hold & monitor"
+        else:
+            why = f"loss {px:.2f} < entry {entry:.2f}"
+        self._log_block_once(key, f"{reason} — HELD ({why})")
+        return False
+
+    def _loss_allows(self, key, reason, exempt_window=False):
+        """止蝕 rules (4: 50MA×2, 5: 100MA, 7: Range×2). Dormant entirely
+        during the 30-min protection window (fill → fill+30 min): they may
+        not execute AND their counters stay frozen — counting starts at minute 31.
+        After the window they may only realize a LOSS: exit price < entry →
+        fire; break-even → hold & monitor; profit → held (logged once per
+        rule — a stop-loss never takes profit); no live quote → held."""
+        if not exempt_window and self.protection_until is not None:
+            if datetime.now() < self.protection_until:
+                self._log_block_once(key + ":win",
+                                     f"{reason} — 止蝕 dormant (protection "
+                                     f"window until {self.protection_until_str()} ET)")
+                return False
             if not self._protection_expired:
                 self._protection_expired = True
-                if self.position:
-                    self.log.info("protection window expired — all exits now "
-                                  "apply to profit AND loss")
-            return True
+                self.log.info("protection window expired — 止蝕 rules now "
+                              "armed (loss-side only)")
         pos = self.position or {}
         entry = float(pos.get("entry_price") or 0)
         if entry <= 0:
             return True                      # nothing to measure against
         px = self._current_exit_price()
         if px is None:
-            self._log_block_once(key, f"{reason} — HELD (no live option quote; "
-                                      f"window until {self.protection_until_str()} ET)")
+            self._log_block_once(key, f"{reason} — HELD (no live option quote)")
             return False
         diff = px - entry
-        if diff > 0.005:                     # half-tick tolerance (tick = 0.01)
-            return True                      # 止賺 — allowed
-        if diff >= -0.005:
-            why = f"break-even {px:.2f} == entry — hold & monitor"
+        if diff < -0.005:
+            return True                      # 止蝕 — allowed
+        if diff >= 0.005:
+            why = f"profit {px:.2f} > entry {entry:.2f} — stop-loss does not take profit"
         else:
-            why = f"loss {px:.2f} < entry {entry:.2f}"
-        self._log_block_once(key, f"{reason} — HELD ({why}; window until "
-                                  f"{self.protection_until_str()} ET)")
+            why = f"break-even {px:.2f} == entry — hold & monitor"
+        self._log_block_once(key, f"{reason} — HELD ({why})")
         return False
+
+    def _sl_counting_open(self):
+        """止蝕 counter (50MA×2 only; Range×2 is window-exempt, counts from minute 0) accumulates only AFTER the 30-min
+        protection window — closes inside the window are ignored, so the
+        count starts fresh at minute 31 (client ruling). The 止賺 counter
+        (9EMA×2) is unaffected: that rule may fire profit-side in-window."""
+        if self.protection_until is None:
+            return True
+        return datetime.now() >= self.protection_until
 
     def protection_until_str(self):
         try:
-            return (self.position["opened_at"] + timedelta(minutes=31)).strftime("%H:%M:%S")
+            return (self.position["opened_at"] + timedelta(minutes=30)).strftime("%H:%M:%S")
         except Exception:
             return "?"
 

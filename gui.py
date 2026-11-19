@@ -48,15 +48,16 @@ EXIT_ROWS = [
     ("ema21", "1 close vs 21EMA"),
     ("ma50",  "2 consecutive closes vs 50MA"),
     ("ma100", "1 close vs 100MA"),
+    ("ma30",  "1 close vs 30MA"),
     ("range", "2 closes beyond opening range"),
     ("r04",   "Stock touches ±0.4R from entry"),
 ]
 EXIT_SHORT = {"tp": "TP %", "ema9": "9EMA ×2", "ema21": "21EMA ×1",
-              "ma50": "50MA ×2", "ma100": "100MA ×1", "range": "Range ×2",
-              "r04": "±0.4R touch"}
+              "ma50": "50MA ×2", "ma100": "100MA ×1", "ma30": "30MA ×1",
+              "range": "Range ×2", "r04": "±0.4R touch"}
 BUY_ROWS = [
     ("breakout", "Breakout: close beyond range, then trigger candle H+0.1R"),
-    ("ma",       "Trend: close above/below ALL six MAs"),
+    ("ma",       "Trend: close above/below all of 9EMA 21EMA 50MA 100MA 200EMA 250MA"),
 ]
 
 
@@ -662,7 +663,7 @@ class BotGUI(tk.Tk):
             self._log(f"{row.symbol} added mid-session — engine starting (will catch up range from history)")
         self._log(f"Added {row.symbol} {row.expiry} K={row.strike_txt} | {row.om}m | "
                   f"TP {row.tp * 100:g}% | ${row.budget:.0f} | buy={row.buy_txt} | "
-                  f"exits={sum(row.exits.values())}/7")
+                  f"exits={sum(row.exits.values())}/8")
 
     def _set_sym(self, s):
         """Set the symbol selector programmatically. Combobox .set() does NOT
@@ -812,7 +813,7 @@ class BotGUI(tk.Tk):
             shown = tuple(self.cart_tree.item(row.iid, "values"))
             self._log(f"Updated {row.symbol}: {row.expiry} {row.strike_txt} | "
                       f"{row.om}m | TP {row.tp * 100:g}% | ${row.budget:.0f} | "
-                      f"buy={row.buy_txt} | exits={sum(row.exits.values())}/7")
+                      f"buy={row.buy_txt} | exits={sum(row.exits.values())}/8")
             self._log(f"row now shows: {shown}")
             if shown != vals:
                 self._log("WARNING: tree values differ from what was written — "
@@ -874,7 +875,7 @@ class BotGUI(tk.Tk):
         engines = {}
         try:
             cfg0 = bot.Config()
-            cfg0.dry_run = True
+            cfg0.dry_run = False
             cfg0.trd_env = TrdEnv.SIMULATE
             cfg0.option_data_source = "futu"
             cfg0.option_code = None
@@ -902,7 +903,7 @@ class BotGUI(tk.Tk):
                 self.status_q.put(("log",
                                    f"engine {row.symbol}: {row.om}m | TP {row.tp * 100:g}% | "
                                    f"${row.budget:.0f}/sym | buy={row.buy_txt} | "
-                                   f"exits={sum(row.exits.values())}/7 ON"
+                                   f"exits={sum(row.exits.values())}/8 ON"
                                    + (f"  {note}" if note else "")))
 
             for row in self.cart:
@@ -1009,8 +1010,34 @@ class BotGUI(tk.Tk):
                 if eng.position is not None:
                     msgs.append("position open — entry-side edits won't apply today")
                 eng.cfg.budget_per_symbol = ch["budget"]
+                old_tp = eng.cfg.tp_pct
                 eng.cfg.tp_pct = ch["tp"]
                 msgs.append(f"TP {ch['tp'] * 100:g}% | ${ch['budget']:g}/sym")
+                # rule-1 immediate re-arm: live position + % changed → cancel
+                # the resting TP and place the new price right now (no poll wait)
+                if eng.position is not None and ch["tp"] != old_tp:
+                    pos = eng.position
+                    px = bot._tick_round(float(pos["entry_price"]) * (1 + ch["tp"]))
+                    if pos.get("tp_order_id"):
+                        try:
+                            eng.trader.cancel(pos["tp_order_id"])
+                        except Exception:
+                            pass
+                        pos["tp_order_id"] = None
+                    held = eng.trader.position_qty(pos["option_code"])
+                    if held is not None and held <= 0:
+                        msgs.append("TP filled during re-arm — nothing re-placed")
+                    elif eng._rule("tp"):
+                        try:
+                            oid = eng.trader.place(pos["option_code"], bot.TrdSide.SELL,
+                                                   int(pos["qty"]), px, remark="ob-takeprofit")
+                            pos["tp_order_id"] = oid
+                            pos["tp_price"] = px
+                            msgs.append(f"TP re-armed @ {px:.2f} immediately")
+                        except Exception as e2:
+                            msgs.append(f"TP re-place failed ({e2}) — poll re-arms ≤10s")
+                    else:
+                        msgs.append(f"TP rule off — will arm @ {px:.2f} when ticked")
                 if eng.H is None:
                     eng.cfg.opening_minutes = ch["om"]
                     msgs.append(f"range {ch['om']}m")
@@ -1180,7 +1207,7 @@ class BotGUI(tk.Tk):
             return
         for key, var in self.live_checks.items():
             eng.gui_rules[key] = bool(var.get())
-        self._log(f"{eng.symbol}: exits={sum(eng.gui_rules.values())}/7 ON "
+        self._log(f"{eng.symbol}: exits={sum(eng.gui_rules.values())}/8 ON "
                   f"(applies next poll — needs Patch M1 in main.py)")
 
     def _sel_engine(self):
