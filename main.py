@@ -86,6 +86,7 @@ class Config:
     # --- strategy ---
     opening_minutes: int = 5                   # 5 / 7 / 10
     trigger_frac: float = 0.10                 # trigger at H + 0.1R
+    strike_target_frac: float = 1.1            # strike target = range edge ± this × R
     abort_frac: float = 0.50                   # abandon if beyond H + 0.5R
     tp_pct: float = 0.18                       # TP on fill price; --tp overrides (0.18/0.28/.../0.98)
     underlying_exit_r: float = 0.4             # exit when stock TOUCHES ±0.4R vs price at option buy (0 = off)
@@ -921,19 +922,20 @@ class SymbolEngine:
         self.log.info("*** %s ENTRY signal at %s (close %.2f) ***",
                       direction, bar.time_key, bar.close)
 
-        # strike selection: GUI pin overrides; otherwise nearest strike to the
-        # trigger price (H+0.1R for CALL / L-0.1R for PUT)
+        # strike selection: GUI pin overrides; otherwise nearest strike to
+        # H + strike_target_frac*R (CALL) / L - strike_target_frac*R (PUT)
         cfg = self.cfg
         if cfg.option_code:
             pass  # manual code — used as-is
         else:
             if cfg.strike_target is None and self.H is not None and self.R:
-                tgt = (self.H + self.cfg.trigger_frac * self.R if direction == LONG
-                       else self.L - self.cfg.trigger_frac * self.R)
+                tgt = (self.H + self.cfg.strike_target_frac * self.R if direction == LONG
+                       else self.L - self.cfg.strike_target_frac * self.R)
                 cfg = replace(cfg, strike_target=float(tgt))
-                self.log.info("auto strike target %.2f (%s trigger) — nearest "
-                              "strike picked at entry", tgt,
-                              "CALL" if direction == LONG else "PUT")
+                self.log.info("auto strike target %.2f (%s, %.1fR off range edge) — "
+                              "nearest strike picked at entry", tgt,
+                              "CALL" if direction == LONG else "PUT",
+                              self.cfg.strike_target_frac)
             try:
                 opt_code = self.trader.pick_option(self.code, direction,
                                                    float(bar.close), cfg)
