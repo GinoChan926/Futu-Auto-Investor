@@ -89,7 +89,8 @@ class _GuiLogBridge(logging.Handler):
 
 
 class TradeRow:
-    def __init__(self, symbol, expiry, strike, budget, om, tp, buy, exits):
+    def __init__(self, symbol, expiry, strike, budget, om, tp, buy, exits, side="BOTH"):
+        self.side = side
         self.symbol, self.expiry, self.strike = symbol, expiry, strike
         self.budget, self.om, self.tp = budget, om, tp
         self.buy, self.exits = dict(buy), dict(exits)
@@ -280,6 +281,16 @@ class BotGUI(tk.Tk):
         ttk.Entry(tpbox2, textvariable=self.custom_tp_var, width=5).pack(side="left")
         ttk.Label(tpbox2, text="%").pack(side="left")
         r += 1
+        ttk.Label(f3, text="Direction (CALL = up-breakout, PUT = down-breakout; tick at least one)",
+                  font=("Helvetica", 11, "bold")).grid(row=r, column=0, sticky="w", pady=(8, 0))
+        r += 1
+        sbox = ttk.Frame(f3)
+        sbox.grid(row=r, column=0, sticky="w", pady=1)
+        self.side_call = tk.BooleanVar(value=True)
+        self.side_put = tk.BooleanVar(value=True)
+        ttk.Checkbutton(sbox, text="CALL — up only", variable=self.side_call).pack(side="left", padx=(0, 14))
+        ttk.Checkbutton(sbox, text="PUT — down only", variable=self.side_put).pack(side="left")
+        r += 1
         ttk.Label(f3, text="Buying rules (tick one or both)", font=("Helvetica", 11, "bold")).grid(
             row=r, column=0, sticky="w", pady=(8, 0))
         r += 1
@@ -308,11 +319,11 @@ class BotGUI(tk.Tk):
             band.grid(row=base + 1, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
             band.columnconfigure(0, weight=1)
             band.rowconfigure(0, weight=1)
-            cols2 = ("symbol", "expiry", "strike", "rng", "tp", "budget")
+            cols2 = ("symbol", "expiry", "strike", "rng", "tp", "budget", "side")
             self.cart_tree = ttk.Treeview(band, columns=cols2, show="headings", height=7)
             for col, txt, w in (("symbol", "Sym", 70), ("expiry", "Expiry", 90),
                                 ("strike", "Strike", 60), ("rng", "Rng", 45),
-                                ("tp", "TP", 45), ("budget", "Budget", 60)):
+                                ("tp", "TP", 45), ("budget", "Budget", 60), ("side", "Side", 60)):
                 self.cart_tree.heading(col, text=txt)
                 self.cart_tree.column(col, width=w, anchor="center")
             self.cart_tree.grid(row=0, column=0, sticky="nsew")
@@ -390,6 +401,17 @@ class BotGUI(tk.Tk):
                 raise ValueError("custom range 1–30 min")
             return v
         return int(self.range_mode.get())
+
+    def _panel_side(self):
+        """CALL/PUT checkboxes -> "CALL" / "PUT" / "BOTH" / "NONE"."""
+        c, p = self.side_call.get(), self.side_put.get()
+        if c and p:
+            return "BOTH"
+        if c:
+            return "CALL"
+        if p:
+            return "PUT"
+        return "NONE"
 
     def _panel_buy(self):
         buy = {k: bool(v.get()) for k, v in self.buy_rules.items()}
@@ -650,20 +672,28 @@ class BotGUI(tk.Tk):
         except Exception as e:
             messagebox.showerror("Invalid settings", str(e))
             return
+        side = self._panel_side()
+        if self._trading and side == "NONE":
+            messagebox.showerror(
+                "Direction",
+                "CALL and PUT are both unticked. A direction-less row must not start "
+                "mid-session — the engine would silently run PUT-only. Tick at least one.")
+            return
         row = TradeRow(s, expiry, self._strike_sel(), budget, om, tp, buy,
-                       {k: bool(v.get()) for k, v in self.exits.items()})
+                       {k: bool(v.get()) for k, v in self.exits.items()},
+                       side=side)
         row.iid = f"trade{self._cart_seq}"
         self._cart_seq += 1
         self.cart.append(row)
         self.cart_tree.insert("", "end", iid=row.iid, values=(
             row.symbol, row.expiry, row.strike_txt, f"{row.om}m",
-            f"{row.tp * 100:g}%", f"${row.budget:.0f}"))
+            f"{row.tp * 100:g}%", f"${row.budget:.0f}", row.side))
         if self._trading:
             self.new_row_q.put(row)
             self._log(f"{row.symbol} added mid-session — engine starting (will catch up range from history)")
         self._log(f"Added {row.symbol} {row.expiry} K={row.strike_txt} | {row.om}m | "
-                  f"TP {row.tp * 100:g}% | ${row.budget:.0f} | buy={row.buy_txt} | "
-                  f"exits={sum(row.exits.values())}/8")
+                  f"TP {row.tp * 100:g}% | ${row.budget:.0f} | side={row.side} | "
+                  f"buy={row.buy_txt} | exits={sum(row.exits.values())}/8")
 
     def _set_sym(self, s):
         """Set the symbol selector programmatically. Combobox .set() does NOT
@@ -710,6 +740,8 @@ class BotGUI(tk.Tk):
             self.buy_rules[k].set(v)
         for k, v in row.exits.items():
             self.exits[k].set(v)
+            self.side_call.set(row.side in ("CALL", "BOTH"))
+            self.side_put.set(row.side in ("PUT", "BOTH"))
 
         # --- bring the option view back to this row's symbol/expiry/strike ---
         try:
@@ -772,6 +804,7 @@ class BotGUI(tk.Tk):
             return
         row.budget, row.om, row.tp, row.buy = budget, om, tp, buy
         row.exits = {k: bool(v.get()) for k, v in self.exits.items()}
+        row.side = self._panel_side()
 
         # expiry/strike — guarded: a failure here must NOT block the repaint
         try:
@@ -808,12 +841,13 @@ class BotGUI(tk.Tk):
                           "cannot repaint (settings ARE saved).")
                 return
             vals = (row.symbol, row.expiry, row.strike_txt, f"{row.om}m",
-                    f"{row.tp * 100:g}%", f"${row.budget:.0f}")
+                    f"{row.tp * 100:g}%", f"${row.budget:.0f}", row.side)
             self.cart_tree.item(row.iid, values=vals)
             shown = tuple(self.cart_tree.item(row.iid, "values"))
             self._log(f"Updated {row.symbol}: {row.expiry} {row.strike_txt} | "
                       f"{row.om}m | TP {row.tp * 100:g}% | ${row.budget:.0f} | "
-                      f"buy={row.buy_txt} | exits={sum(row.exits.values())}/8")
+                      f"side={row.side} | buy={row.buy_txt} | "
+                      f"exits={sum(row.exits.values())}/8")
             self._log(f"row now shows: {shown}")
             if shown != vals:
                 self._log("WARNING: tree values differ from what was written — "
@@ -861,6 +895,15 @@ class BotGUI(tk.Tk):
         if not self.cart:
             messagebox.showerror("Empty", "Add at least one trade first.")
             return
+        bad = [r.symbol for r in self.cart if getattr(r, "side", "BOTH") == "NONE"]
+        if bad:
+            messagebox.showerror(
+                "Direction",
+                "These rows have CALL and PUT both unticked:\n  "
+                + "\n  ".join(bad)
+                + "\n\nA direction-less row must not start — tick CALL, PUT or both, "
+                "then UPDATE SELECTED ROW (or re-add).")
+            return
         self.engine_running = True
         self._trading = True
         self.start_btn.configure(state="disabled")
@@ -896,13 +939,15 @@ class BotGUI(tk.Tk):
                               opening_minutes=row.om,
                               tp_pct=row.tp,
                               buy_rule_breakout=row.buy["breakout"],
-                              buy_rule_ma=row.buy["ma"])
+                              buy_rule_ma=row.buy["ma"],
+                              only_side=row.side)
                 eng = bot.SymbolEngine(cfg, trader, row.symbol)
                 eng.gui_rules = dict(row.exits)  # per-symbol exits (Patch M1)
                 engines[row.symbol] = eng
                 self.status_q.put(("log",
                                    f"engine {row.symbol}: {row.om}m | TP {row.tp * 100:g}% | "
-                                   f"${row.budget:.0f}/sym | buy={row.buy_txt} | "
+                                   f"${row.budget:.0f}/sym | side={row.side} | "
+                                   f"buy={row.buy_txt} | "
                                    f"exits={sum(row.exits.values())}/8 ON"
                                    + (f"  {note}" if note else "")))
 
