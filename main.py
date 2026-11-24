@@ -294,6 +294,24 @@ class Trader:
                 return int(row["acc_id"])
         return int(acc.iloc[0]["acc_id"])
 
+    def tp_fill_info(self, tp_order_id):
+        """Return (dealt_avg_price, dealt_qty) for the TP order, or (None, None)."""
+        try:
+            ret, df = self.tc.order_list_query(trd_env=self.cfg.trd_env, **self._akk())
+            if ret != RET_OK or df is None or not len(df):
+                return None, None
+            row = df[df["order_id"] == tp_order_id]
+            if not len(row):
+                return None, None
+            r = row.iloc[0]
+            px, dq = r.get("dealt_avg_price"), r.get("dealt_qty")
+            px = float(px) if px not in (None, "") else None
+            dq = float(dq) if dq not in (None, "") else None
+            return px, dq
+        except Exception as e:
+            self.log.warning("tp_fill_info query failed (%s)", e)
+            return None, None
+
     def _akk(self):
         return {"acc_id": self.acc_id} if self.acc_id else {}
 
@@ -596,6 +614,27 @@ class Trader:
         if bid <= 0 or ask <= 0:
             raise NoQuoteSkip(f"no valid option quote (bid {bid:.2f} / ask {ask:.2f}) "
                               f"for {opt_code}")
+        # crossed quote (one side of the book is stale): wait and re-check
+        # twice; if it never heals, skip this bar — never trade a book we
+        # cannot read (ruling: two waits, then next signal)
+        for wait_no in (1, 2):
+            if bid <= ask:
+                break
+            self.log.warning("crossed quote for %s (bid %.2f > ask %.2f) — "
+                             "wait 5s, re-check %d/2", opt_code, bid, ask, wait_no)
+            time.sleep(5)
+            try:
+                s = self.snapshot(opt_code)
+                bid, ask = float(s["bid_price"]), float(s["ask_price"])
+            except Exception as e:
+                self.log.warning("option snapshot failed (%s)", e)
+        if bid <= 0 or ask <= 0:
+            raise NoQuoteSkip(f"no valid option quote after crossed-quote re-checks "
+                              f"(bid {bid:.2f} / ask {ask:.2f}) for {opt_code}")
+        if bid > ask:
+            raise NoQuoteSkip(f"crossed quote persisted (bid {bid:.2f} > ask {ask:.2f}) "
+                              f"for {opt_code} after 2 re-checks — skipping this bar, "
+                              f"staying SCANNING")
         if cfg.budget_per_symbol > 0:
             n = max(1, int(cfg.budget_per_symbol // (ask * 100)))
             self.log.info("budget %.2f / (%.2f×100) → %d contract(s)",
@@ -748,9 +787,12 @@ class SymbolEngine:
         self.protection_until = None     # protection-window end (fill+30 min)
         self._gate_logged = set()        # rules already logged as HELD this window
         self._protection_expired = False
+        self._prefill_skipped = False
         self._lock_logged = False
 
     def _ensure_warmup(self, now_et):
+        if getattr(self, "_spawned_at", None) is None:
+            self._spawned_at = datetime.now(TZ_NY)  # engine birthday — backlog boundary
         if self.warmup is None:
             self.warmup = load_warmup(self.trader.qc, self.code, now_et, days=3)
             self.log.info("warm-up loaded: %d bars", len(self.warmup))
@@ -841,6 +883,24 @@ class SymbolEngine:
             return
 
         is_live = (now_et - t.tz_localize(TZ_NY)).total_seconds() <= self.cfg.live_window_min * 60
+        # Backlog ruling (user, 2025-11-20): a mid-session spawn replays the
+        # day's history to rebuild state (range / confirm / over-extension),
+        # but signals that fired BEFORE this engine started are never acted
+        # on — only current (post-spawn) signals are actionable.
+        spawned = getattr(self, "_spawned_at", None)
+        if spawned is not None:
+            try:
+                backlog_bar = t.tz_localize(TZ_NY) < spawned
+            except Exception:
+                backlog_bar = False
+            if backlog_bar:
+                if not getattr(self, "_backlog_logged", False):
+                    self._backlog_logged = True
+                    self.log.info("backlog bars before engine start (%s) replayed for "
+                                  "state only — signals from before spawn are not "
+                                  "actionable (ruling: current signals only)",
+                                  spawned.strftime("%H:%M:%S"))
+                is_live = False
         o, h, l, c = bar.open, bar.high, bar.low, bar.close
         H, L, R = self.H, self.L, self.R
 
@@ -969,6 +1029,7 @@ class SymbolEngine:
         self.protection_until = datetime.now() + timedelta(minutes=30)
         self._gate_logged = set()
         self._protection_expired = False
+        self._prefill_skipped = False
         try:
             end_et = (self.position["opened_at"] + timedelta(minutes=30)).strftime("%H:%M:%S")
         except Exception:
@@ -1030,8 +1091,50 @@ class SymbolEngine:
         held = self.trader.position_qty(pos["option_code"])
         if held is not None and held <= 0:
             self.log.info("position already closed (take-profit hit?)")
+            self._log_tp_fill_close()
             return self._after_close("take-profit hit while monitoring")
+        # Ruling B (user, 2025-11-20): exit rules evaluate only bars CLOSED
+        # after the entry fill — pre-fill history never feeds counters or
+        # MA/touch checks. Manual FLATTEN / LIMIT and 12:00 flat are command
+        # paths, not bar paths — unaffected.
+        try:
+            fill_at = pos["opened_at"].replace(tzinfo=None)
+            try:
+                bar_close = bar.time_key + timedelta(minutes=1)
+            except TypeError:
+                bar_close = datetime.strptime(str(bar.time_key)[:19],
+                                              "%Y-%m-%d %H:%M:%S") + timedelta(minutes=1)
+            prefill = bar_close <= fill_at
+        except Exception:
+            prefill = False
+        if prefill:
+            if not getattr(self, "_prefill_skipped", False):
+                self._prefill_skipped = True
+                self.log.info("pre-fill bar %s — closed before the entry fill; skipped "
+                              "for exit rules (ruling B: counters start post-fill)",
+                              bar.time_key)
+            return
         o, c, d = bar.open, bar.close, pos["direction"]
+        # ⑦ timely arming notice: the expiry latch used to wait for the first
+        # 止蝕 MA touch; now it fires on the first evaluated bar after the
+        # window ends. Shared flag with _loss_allows — no duplicate line,
+        # rule behaviour unchanged.
+        pu = getattr(self, "protection_until", None)
+        if pu is not None and not getattr(self, "_protection_expired", False):
+            expired = None
+            try:
+                expired = not (datetime.now() < pu)          # same form as _loss_allows
+            except TypeError:
+                try:
+                    expired = datetime.now(TZ_NY) >= pu      # aware fallback
+                except Exception:
+                    expired = None
+            except Exception:
+                expired = None
+            if expired:
+                self._protection_expired = True
+                self.log.info("protection window expired — 止蝕 rules now armed "
+                              "(loss-side only)")
 
         # Re-arm guard (edge fix): count-rules (9EMA x2 / 50MA x2 / Range x2)
         # only trust closes gathered while the rule stays ticked. Any tick
@@ -1218,6 +1321,23 @@ class SymbolEngine:
             return (self.position["opened_at"] + timedelta(minutes=30)).strftime("%H:%M:%S")
         except Exception:
             return "?"
+
+    def _log_tp_fill_close(self):
+        pos = self.position or {}
+        oid = pos.get("tp_order_id")
+        if not oid:
+            self.log.info("TP order id unavailable — closed while monitoring; see order list")
+            return
+        px, dq = self.trader.tp_fill_info(oid)
+        entry = float(pos.get("entry_price") or 0)
+        n = int(dq or pos.get("qty") or 0)
+        if px and px > 0 and entry > 0 and n > 0:
+            pl = round((px - entry) * n * 100)
+            self.log.info("CLOSED %s x%d @ %.2f (take-profit filled while monitoring) "
+                          "| P/L %s%d USD", pos.get("option_code"), n, px,
+                          "+" if pl >= 0 else "", pl)
+        else:
+            self.log.info("TP order %s fill details unavailable — see order list", oid)
 
     def _after_close(self, reason=""):
         self.position = None          # stop touch/exit/TP monitors from re-firing

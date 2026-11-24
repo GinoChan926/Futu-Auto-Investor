@@ -331,8 +331,15 @@ class BotGUI(tk.Tk):
             cart_sb.grid(row=0, column=1, sticky="ns")
             self.cart_tree.configure(yscrollcommand=cart_sb.set)
             self.cart_tree.bind("<<TreeviewSelect>>", self._load_row_into_panel)
-            ttk.Button(band, text="✕ Remove selected", command=self.remove_from_cart).grid(
-                row=1, column=0, sticky="ew", pady=(6, 0))
+            btnrow = ttk.Frame(band)
+            btnrow.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+            ttk.Button(btnrow, text="✕ Remove selected",
+                       command=self.remove_from_cart).pack(
+                side="left", expand=True, fill="x", padx=(0, 4))
+            ttk.Button(btnrow, text="💾 SAVE ROWS",
+                       command=self.save_rows).pack(side="left", padx=4)
+            ttk.Button(btnrow, text="📂 LOAD ROWS",
+                       command=self.load_rows).pack(side="left")
     # ------------------------------------------------------------ parsers
     def _tp(self):
         if self.tp_mode.get() == "custom":
@@ -866,6 +873,105 @@ class BotGUI(tk.Tk):
             self._log(f"Removed trade: {row.symbol} {row.expiry}.")
         self.cart_tree.delete(sel[0])
 
+    def save_rows(self):
+        """Manual snapshot (user ruling): SAVE writes the whole list to
+        trade_rows.json; nothing auto-saves. Edit rows then SAVE again."""
+        import json
+        import os
+        from datetime import datetime
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "trade_rows.json")
+        data = {"saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "rows": [{"symbol": r.symbol, "expiry": r.expiry,
+                          "strike": r.strike, "budget": r.budget, "om": r.om,
+                          "tp": r.tp, "buy": dict(r.buy), "exits": dict(r.exits),
+                          "side": r.side} for r in self.cart]}
+        try:
+            with open(path, "w") as f:
+                json.dump(data, f, indent=1)
+            self._log(f"rows saved → trade_rows.json ({len(self.cart)} rows, "
+                      f"saved {data['saved_at']})")
+        except Exception as e:
+            messagebox.showerror("Save failed", str(e))
+
+    def load_rows(self):
+        """Manual restore (user ruling): REPLACE the trade list with the saved
+        file after confirmation. Blocked while trading."""
+        import json
+        import os
+        if self._trading:
+            messagebox.showerror(
+                "Load blocked",
+                "Trading is running — a mid-session LOAD would desync the list "
+                "from the running engines. Add rows manually instead.")
+            return
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "trade_rows.json")
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            messagebox.showerror("No save file",
+                                 "trade_rows.json not found — SAVE ROWS first.")
+            return
+        except Exception as e:
+            messagebox.showerror("Load failed", str(e))
+            return
+        rows = data.get("rows") or []
+        if not rows:
+            messagebox.showerror("Empty save", "The file contains no rows.")
+            return
+        if self.cart and not messagebox.askyesno(
+                "Replace list?",
+                f"LOAD will REPLACE the current {len(self.cart)} row(s) with the "
+                f"{len(rows)} row(s) saved {data.get('saved_at', '?')}.\n\nContinue?"):
+            return
+        for iid in list(self.cart_tree.get_children()):
+            self.cart_tree.delete(iid)
+        self.cart = []
+        added, skipped = 0, []
+        for d in rows:
+            sym = str(d.get("symbol") or "").strip().upper()
+            if not sym or any(r.symbol == sym for r in self.cart):
+                skipped.append(sym or "?")
+                continue
+            try:
+                st = d.get("strike")
+                st = float(st) if st not in (None, "") else None
+            except (TypeError, ValueError):
+                st = None
+            buy_in = d.get("buy") or {}
+            row = TradeRow(
+                sym, str(d.get("expiry") or ""), st,
+                float(d.get("budget") or 500), int(d.get("om") or 5),
+                float(d.get("tp") or 0.18),
+                {"breakout": bool(buy_in.get("breakout", True)),
+                 "ma": bool(buy_in.get("ma", True))},
+                {k: bool((d.get("exits") or {}).get(k, True)) for k, _t in EXIT_ROWS},
+                side=str(d.get("side") or "BOTH"))
+            row.iid = f"trade{self._cart_seq}"
+            self._cart_seq += 1
+            self.cart.append(row)
+            self.cart_tree.insert("", "end", iid=row.iid, values=(
+                row.symbol, row.expiry, row.strike_txt, f"{row.om}m",
+                f"{row.tp * 100:g}%", f"${row.budget:.0f}", row.side))
+            added += 1
+        # ── EXPIRY NOTICE (owner-approved product fix): saved rows whose
+        #    expiry < today (or missing) would silently fail every entry.
+        #    Warn at load time; start_trading blocks on the same condition.
+        _today = now_et().strftime("%Y-%m-%d")
+        _stale = [(r.symbol, str(r.expiry)[:10] or "(none)") for r in self.cart
+                  if not str(r.expiry)[:10] or str(r.expiry)[:10] < _today]
+        if _stale:
+            self._log(
+                "WARNING — rows with EXPIRED/missing expiry: "
+                + ", ".join(f"{s} {x}" for s, x in _stale)
+                + " — UPDATE each row (click row → pick new date → UPDATE "
+                  "SELECTED ROW) before START; START blocks on stale rows.")
+        self._log(f"loaded {added} row(s) from trade_rows.json "
+                  f"(saved {data.get('saved_at', '?')})"
+                  + (f" — skipped: {', '.join(skipped)}" if skipped else ""))
+
     def _reset_selected_row_strike(self):
         """Second click on a pinned strike (un-pin): any selected trade-list
         row goes back to strike=AUTO — the engine re-picks the nearest strike
@@ -902,7 +1008,22 @@ class BotGUI(tk.Tk):
                 "These rows have CALL and PUT both unticked:\n  "
                 + "\n  ".join(bad)
                 + "\n\nA direction-less row must not start — tick CALL, PUT or both, "
-                "then UPDATE SELECTED ROW (or re-add).")
+                  "then UPDATE SELECTED ROW (or re-add).")
+            return
+        # ── EXPIRY GUARD: a saved row whose expiry < today would silently
+        #    fail every entry (pick_option queries a chain that no longer
+        #    exists). Block START and name the stale rows.
+        today = now_et().strftime("%Y-%m-%d")
+        stale = [(r.symbol, r.expiry) for r in self.cart
+                 if str(r.expiry)[:10] < today]
+        if stale:
+            messagebox.showerror(
+                "Expired rows",
+                "These rows have an expiry BEFORE today (" + today + "):\n  "
+                + "\n  ".join(f"{s}: {x}" for s, x in stale)
+                + "\n\nEntries would silently fail — UPDATE each row's expiry "
+                  "(click row → pick date → UPDATE SELECTED ROW) or re-add, "
+                  "then START again.")
             return
         self.engine_running = True
         self._trading = True
@@ -1146,6 +1267,28 @@ class BotGUI(tk.Tk):
         self.mon_tree.bind("<<TreeviewSelect>>", self._on_mon_select)
         self.mon_status = ttk.Label(left, text="waiting…")
         self.mon_status.grid(row=1, column=0, sticky="w", pady=(6, 0))
+
+        # ── BUG#1 FIX (option 2): _enter_monitor destroys the setup panel,
+        #    which took cart_tree with it — add_to_cart's cart_tree.insert then
+        #    crashed (TclError) on every mid-session ADD. Re-host a compact
+        #    trade list here, pre-filled with the existing cart rows, so
+        #    add_to_cart (L695) and the dialog reuse (L317 guard) both work.
+        cband = ttk.LabelFrame(self.main, text="Trade list (mid-session adds appear here)",
+                               padding=4)
+        cband.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        cband.columnconfigure(0, weight=1)
+        cols2 = ("symbol", "expiry", "strike", "rng", "tp", "budget", "side")
+        self.cart_tree = ttk.Treeview(cband, columns=cols2, show="headings", height=3)
+        for col, txt, w in (("symbol", "Sym", 70), ("expiry", "Expiry", 90),
+                            ("strike", "Strike", 60), ("rng", "Rng", 45),
+                            ("tp", "TP", 45), ("budget", "Budget", 60), ("side", "Side", 60)):
+            self.cart_tree.heading(col, text=txt)
+            self.cart_tree.column(col, width=w, anchor="center")
+        self.cart_tree.grid(row=0, column=0, sticky="ew")
+        for row in self.cart:
+            self.cart_tree.insert("", "end", iid=row.iid, values=(
+                row.symbol, row.expiry, row.strike_txt, f"{row.om}m",
+                f"{row.tp * 100:g}%", f"${row.budget:.0f}", row.side))
 
         right = ttk.LabelFrame(self.main, text="Selected symbol — controls & live strategy", padding=10)
         right.grid(row=0, column=1, sticky="nsew")
