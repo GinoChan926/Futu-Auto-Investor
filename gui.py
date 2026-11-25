@@ -153,11 +153,16 @@ class BotGUI(tk.Tk):
         self.engine_thread = None
         self.engine_running = False
         self.monitoring = False
+        self._cart_sig = None  # last sampled trade-list signature
+        self._cart_changed_at = None  # ET time of last observed list change
+        self._session_live = False  # True between START and the post-12:05 reset
+        self._auto_date = ""  # one auto-start attempt per ET day
 
         self._build_ui()
         self.budget_var.trace_add("write", lambda *_: self._update_est())
         self.after(350, self._poll_queue)
         self.after(1200, self._tick_clock)
+        self.after(30000, self._auto_tick)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     # ------------------------------------------------------------------ UI
@@ -182,6 +187,9 @@ class BotGUI(tk.Tk):
         self.start_btn = ttk.Button(top, text="▶ START TRADING",
                                     command=self.start_trading, state="normal")
         self.start_btn.grid(row=0, column=7, padx=(16, 0), ipady=4)
+        self._auto_status = tk.StringVar(value="")
+        ttk.Label(top, textvariable=self._auto_status).grid(
+            row=0, column=8, padx=(12, 0))
 
         self.main = ttk.Frame(self, padding=(10, 0, 10, 10))
         self.main.grid(row=1, column=0, sticky="nsew")
@@ -995,16 +1003,123 @@ class BotGUI(tk.Tk):
             self._log(f"[un-pin] {row.symbol} row strike → AUTO "
                       "(engine picks nearest to trigger at entry)")
     # ------------------------------------------------------------- trading
-    def start_trading(self):
+    def _block(self, auto, title, msg):
+        """START refused. auto=True (unattended): log only — a modal
+        messagebox would freeze the unattended mainloop forever."""
+        if auto:
+            self._log("AUTO-START BLOCKED — " + title + ": " + msg)
+        else:
+            messagebox.showerror(title, msg)
+
+    def _auto_tick(self):
+        """30s heartbeat. Samples the trade list: ANY change (add, remove,
+        or any field edit) observed since 09:20 ET cancels today's
+        unattended start — the user is present and presses START themselves.
+        Otherwise 09:30–09:45 ET weekday: one unattended start. After the
+        session thread dies (12:05): back to the setup panel."""
+        self.after(30000, self._auto_tick)
+        sig = tuple(
+            (getattr(r, "iid", ""), r.symbol, str(getattr(r, "expiry", ""))[:10],
+             getattr(r, "strike", None), getattr(r, "budget", None),
+             getattr(r, "om", None), getattr(r, "tp", None),
+             tuple(sorted((k, bool(v)) for k, v in getattr(r, "buy", {}).items())),
+             tuple(sorted((k, bool(v)) for k, v in getattr(r, "exits", {}).items())),
+             getattr(r, "side", "BOTH"))
+            for r in self.cart)
+        now = now_et()
+        if hasattr(self, "_auto_status"):
+            self._auto_status.set(self._auto_text(now))
+        if self._cart_sig is None:
+            self._cart_sig = sig  # first sample = baseline, not a change
+        elif sig != self._cart_sig:
+            self._cart_sig = sig
+            self._cart_changed_at = now  # literally any list change counts
+        if self._session_live and not self.engine_running:
+            self._reset_to_setup()
+            return
+        if self.engine_running or self._session_live:
+            return
+        if now.weekday() >= 5:
+            return
+        today = now.strftime("%Y-%m-%d")
+        if self._auto_date == today:
+            return
+        m = now.hour * 60 + now.minute
+        if m > 585:  # past 09:45 ET
+            self._auto_date = today
+            self._log("auto-start window (09:30–09:45 ET) missed — press START manually")
+            return
+        if m >= 570:  # 09:30 ET
+            self._auto_date = today
+            ch = self._cart_changed_at
+            if ch is not None and ch.date() == now.date() \
+                    and ch.hour * 60 + ch.minute >= 560:
+                self._log("AUTO-START CANCELLED — trade list changed since 09:20 ET "
+                          "(user present). Press ▶ START TRADING when ready.")
+                return
+            self._log("auto-start: starting today's session unattended "
+                      "(rows in the trade list go live)")
+            self.start_trading(auto=True)
+
+    def _auto_text(self, now):
+        """One-line top-bar indicator: will 09:30 ET fire unattended?"""
+        if self._session_live:
+            return "AUTO-START — session live"
+        if now.weekday() >= 5:
+            return "AUTO-START off (weekend)"
+        m = now.hour * 60 + now.minute
+        if m > 585:
+            return "AUTO-START off — 09:45 window missed (press START)"
+        ch = self._cart_changed_at
+        if (m >= 560 and ch is not None and ch.date() == now.date()
+                and ch.hour * 60 + ch.minute >= 560):
+            return "AUTO-START off — trade list changed (press START)"
+        today = now.strftime("%Y-%m-%d")
+        if self._auto_date == today:
+            return "AUTO-START off — used today (press START manually)"
+        if m >= 570:
+            return "AUTO-START firing…"
+        if m >= 560:
+            return f"AUTO-START armed — fires 09:30 ET (in {570 - m} min)"
+        return "AUTO-START armed — fires 09:30 ET"
+
+    def _reset_to_setup(self):
+        """Session over: rebuild the first-tab setup panel. Committed rows are
+        kept (refilled into the fresh trade list) so tomorrow's auto-start
+        trades them; uncommitted panel drafts are cleared."""
+        self._session_live = False
+        self.monitoring = False
+        self.engines = {}
+        self._sel_map = {}
+        for q in (self.cmd_q, self.new_row_q, self.status_q):
+            try:
+                while True:
+                    q.get_nowait()
+            except queue.Empty:
+                pass
+        self._build_setup_frame(self.main)
+        self.start_btn.configure(state="normal")
+        self.log.configure(height=4)
+        for row in self.cart:
+            if not self.cart_tree.exists(row.iid):
+                self.cart_tree.insert("", "end", iid=row.iid, values=(
+                    row.symbol, row.expiry, row.strike_txt, f"{row.om}m",
+                    f"{row.tp * 100:g}%", f"${row.budget:.0f}", row.side))
+        self._cart_sig = None  # re-baseline after the rebuild
+        self._cart_changed_at = None
+        self._log("Session over — back to setup. Trade list kept for the next "
+                  "session (refresh expiries if the guard flags them).")
+
+    def start_trading(self, auto=False):
         if self.engine_running:
             return
         if not self.cart:
-            messagebox.showerror("Empty", "Add at least one trade first.")
+            self._block(auto, "Empty", "Add at least one trade first.")
             return
         bad = [r.symbol for r in self.cart if getattr(r, "side", "BOTH") == "NONE"]
         if bad:
-            messagebox.showerror(
-                "Direction",
+            self._block(
+                auto, "Direction",
                 "These rows have CALL and PUT both unticked:\n  "
                 + "\n  ".join(bad)
                 + "\n\nA direction-less row must not start — tick CALL, PUT or both, "
@@ -1017,8 +1132,8 @@ class BotGUI(tk.Tk):
         stale = [(r.symbol, r.expiry) for r in self.cart
                  if str(r.expiry)[:10] < today]
         if stale:
-            messagebox.showerror(
-                "Expired rows",
+            self._block(
+                auto, "Expired rows",
                 "These rows have an expiry BEFORE today (" + today + "):\n  "
                 + "\n  ".join(f"{s}: {x}" for s, x in stale)
                 + "\n\nEntries would silently fail — UPDATE each row's expiry "
@@ -1027,6 +1142,7 @@ class BotGUI(tk.Tk):
             return
         self.engine_running = True
         self._trading = True
+        self._session_live = True
         self.start_btn.configure(state="disabled")
         self._log(f"Starting {len(self.cart)} engine(s) — each with its own strategy.")
         self.engine_thread = threading.Thread(target=self._worker, daemon=True)

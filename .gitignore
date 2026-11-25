@@ -3,3 +3,6 @@ trade_log.json
 performance_log.json
 param_history.json
 alert_log.json
+logs/
+__pycache__/
+*.pyc
