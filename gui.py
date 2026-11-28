@@ -157,6 +157,8 @@ class BotGUI(tk.Tk):
         self._cart_changed_at = None  # ET time of last observed list change
         self._session_live = False  # True between START and the post-12:05 reset
         self._auto_date = ""  # one auto-start attempt per ET day
+        self._env_mode = "SIM"  # SIM | REAL — captured at each START
+        self._unlock_pw = None  # REAL unlock pw — memory only, never saved
 
         self._build_ui()
         self.budget_var.trace_add("write", lambda *_: self._update_est())
@@ -183,7 +185,16 @@ class BotGUI(tk.Tk):
         self.spot_label.grid(row=0, column=4, padx=(6, 16))
         self.clock_label = ttk.Label(top, text="-")
         self.clock_label.grid(row=0, column=5)
-        ttk.Label(top, text="  |  SIMULATE / DRY-RUN", foreground="#b85c00").grid(row=0, column=6)
+        _st = ttk.Style()
+        _st.configure("Env.Sim.TButton", foreground="#b85c00")
+        _st.configure("Env.Real.TButton", foreground="#c0392b")
+        self._env_btn = ttk.Button(top, text="ENV: SIM (paper)", width=16,
+                                   command=self._on_env_toggle,
+                                   style="Env.Sim.TButton")
+        self._env_btn.grid(row=0, column=6, padx=(6, 0))
+        self._auto_enabled = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="AUTO-START", variable=self._auto_enabled,
+                        command=self._on_auto_toggle).grid(row=0, column=9, padx=(12, 0))
         self.start_btn = ttk.Button(top, text="▶ START TRADING",
                                     command=self.start_trading, state="normal")
         self.start_btn.grid(row=0, column=7, padx=(16, 0), ipady=4)
@@ -1039,6 +1050,8 @@ class BotGUI(tk.Tk):
             return
         if self.engine_running or self._session_live:
             return
+        if not self._auto_enabled.get():
+            return  # AUTO-START toggle is off
         if now.weekday() >= 5:
             return
         today = now.strftime("%Y-%m-%d")
@@ -1062,26 +1075,29 @@ class BotGUI(tk.Tk):
             self.start_trading(auto=True)
 
     def _auto_text(self, now):
-        """One-line top-bar indicator: will 09:30 ET fire unattended?"""
+        """One-line top-bar indicator: will 09:30 ET fire unattended?
+        Every branch states ON or OFF first — no ambiguity."""
         if self._session_live:
             return "AUTO-START — session live"
+        if not self._auto_enabled.get():
+            return "AUTO-START OFF — tick the box to arm"
         if now.weekday() >= 5:
-            return "AUTO-START off (weekend)"
+            return "AUTO-START ON — weekend, no firing"
         m = now.hour * 60 + now.minute
         if m > 585:
-            return "AUTO-START off — 09:45 window missed (press START)"
+            return "AUTO-START ON — outside today's 09:30–09:45 ET window"
         ch = self._cart_changed_at
         if (m >= 560 and ch is not None and ch.date() == now.date()
                 and ch.hour * 60 + ch.minute >= 560):
-            return "AUTO-START off — trade list changed (press START)"
+            return "AUTO-START ON — CANCELLED (list changed after 09:20 ET)"
         today = now.strftime("%Y-%m-%d")
         if self._auto_date == today:
-            return "AUTO-START off — used today (press START manually)"
+            return "AUTO-START ON — already fired or blocked today"
         if m >= 570:
-            return "AUTO-START firing…"
+            return "AUTO-START ON — firing…"
         if m >= 560:
-            return f"AUTO-START armed — fires 09:30 ET (in {570 - m} min)"
-        return "AUTO-START armed — fires 09:30 ET"
+            return f"AUTO-START ON — fires 09:30 ET (in {570 - m} min)"
+        return "AUTO-START ON — armed, fires 09:30 ET"
 
     def _reset_to_setup(self):
         """Session over: rebuild the first-tab setup panel. Committed rows are
@@ -1109,6 +1125,59 @@ class BotGUI(tk.Tk):
         self._cart_changed_at = None
         self._log("Session over — back to setup. Trade list kept for the next "
                   "session (refresh expiries if the guard flags them).")
+
+    def _on_env_toggle(self):
+        """ENV button: SIM (paper) <-> REAL (live). REAL demands typing REAL
+        plus the optional unlock password (memory only, never written to
+        disk). Running engines keep the env they were started with; the
+        setting applies from the next START."""
+        from tkinter import simpledialog
+        if self._env_mode == "REAL":
+            self._env_mode = "SIM"
+            self._unlock_pw = None
+            self._env_btn.configure(text="ENV: SIM (paper)", style="Env.Sim.TButton")
+            self._log("ENV = SIM — no real orders.")
+            return
+        ans = simpledialog.askstring(
+            "REAL MONEY",
+            "Switch to REAL? Live orders will be placed with real money.\n"
+            "Type REAL to confirm:", parent=self)
+        if ans != "REAL":
+            self._log("ENV change cancelled — staying SIM.")
+            return
+        pw = simpledialog.askstring(
+            "Unlock password",
+            "REAL unlock password (OpenD trade password; leave empty if "
+            "your account does not need one):", show="*", parent=self)
+        self._env_mode = "REAL"
+        self._unlock_pw = pw or None
+        self._env_btn.configure(text="ENV: REAL (LIVE)", style="Env.Real.TButton")
+        if self.engine_running:
+            self._log("ENV switched to REAL — running engines keep their env; "
+                      "applies from the next START.")
+        else:
+            self._log("ENV = REAL — next START places LIVE orders. "
+                      "Triple-check rows, budgets and the OpenD account.")
+
+    def _on_auto_toggle(self):
+        """AUTO-START checkbox. Enabled = fires unattended 09:30–09:45 ET on
+        trading days in the CURRENT env (SIM or REAL). In REAL mode enabling
+        demands one explicit confirmation. Guards (empty / expired / changed
+        list) still cancel the fire."""
+        if self._auto_enabled.get():
+            if getattr(self, "_env_mode", "SIM") == "REAL":
+                ok = messagebox.askyesno(
+                    "REAL auto-start",
+                    "Enable UNATTENDED auto-start in REAL-MONEY mode?\n"
+                    "Live orders will be placed at 09:30 ET with nobody watching.")
+                if not ok:
+                    self._auto_enabled.set(False)
+                    self._log("auto-start enable cancelled — staying off.")
+                    return
+            self._log("auto-start ENABLED — fires 09:30–09:45 ET on trading days "
+                      "(guards still apply: empty / expired / mid-edit lists cancel it).")
+        else:
+            self._log("auto-start disabled.")
 
     def start_trading(self, auto=False):
         if self.engine_running:
@@ -1156,7 +1225,14 @@ class BotGUI(tk.Tk):
         try:
             cfg0 = bot.Config()
             cfg0.dry_run = False
-            cfg0.trd_env = TrdEnv.SIMULATE
+            cfg0.trd_env = (TrdEnv.REAL if getattr(self, "_env_mode", "SIM") == "REAL"
+                            else TrdEnv.SIMULATE)
+            if cfg0.trd_env == TrdEnv.REAL:
+                cfg0.unlock_password = getattr(self, "_unlock_pw", None)
+                self.status_q.put(("log",
+                                   "*** REAL-MONEY MODE — this session places LIVE orders ***"))
+            else:
+                self.status_q.put(("log", "SIM mode — no real orders."))
             cfg0.option_data_source = "futu"
             cfg0.option_code = None
             cfg0.only_side = "BOTH"

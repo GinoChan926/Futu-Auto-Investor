@@ -292,7 +292,9 @@ class Trader:
             if _same(row["trd_env"], self.cfg.trd_env):
                 self.log.info("using account acc_id=%s env=%s", row["acc_id"], row["trd_env"])
                 return int(row["acc_id"])
-        return int(acc.iloc[0]["acc_id"])
+        raise RuntimeError(
+            f"no account with env={self.cfg.trd_env} in OpenD — log OpenD "
+            "into the matching account (REAL money needs a REAL account)")
 
     def tp_fill_info(self, tp_order_id):
         """Return (dealt_avg_price, dealt_qty) for the TP order, or (None, None)."""
