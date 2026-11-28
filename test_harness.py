@@ -1956,6 +1956,15 @@ def run_gui_tests(app):
     print("\n== GUI: monitor edit/toggle ==")
 
     def _select(eng):
+        # Fixtures build TradeRow() directly, which leaves iid="" — production
+        # paths (add_to_cart / load_rows) always assign a unique iid before a
+        # row enters the cart. Assign one here so _enter_monitor's refill
+        # (iid=row.iid) cannot collide on the empty-string item name.
+        _n = 0
+        for _r in app.cart:
+            if not getattr(_r, "iid", ""):
+                _r.iid = f"harness{_n}"
+                _n += 1
         try:
             app._enter_monitor()
         except Exception as e:
