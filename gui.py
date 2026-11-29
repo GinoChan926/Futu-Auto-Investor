@@ -140,6 +140,8 @@ class BotGUI(tk.Tk):
         self.ed_expiry = tk.StringVar(value="")
         self.ed_strike = tk.StringVar(value="")
         self.ed_buy = {k: tk.BooleanVar(value=True) for k, _ in BUY_ROWS}
+        self.ed_side = {"CALL": tk.BooleanVar(value=True),
+                        "PUT": tk.BooleanVar(value=True)}  # both ON = BOTH
         self.cart: list[TradeRow] = []
         self._cart_seq = 0
 
@@ -1370,6 +1372,10 @@ class BotGUI(tk.Tk):
                 eng.cfg.budget_per_symbol = ch["budget"]
                 old_tp = eng.cfg.tp_pct
                 eng.cfg.tp_pct = ch["tp"]
+                if ch.get("side") and eng.cfg.only_side != ch["side"]:
+                    eng.cfg.only_side = ch["side"]
+                    msgs.append(f"direction → {ch['side']} (next entry honours it; "
+                                "an open position is untouched)")
                 msgs.append(f"TP {ch['tp'] * 100:g}% | ${ch['budget']:g}/sym")
                 # rule-1 immediate re-arm: live position + % changed → cancel
                 # the resting TP and place the new price right now (no poll wait)
@@ -1536,12 +1542,17 @@ class BotGUI(tk.Tk):
         ttk.Label(bg, text="Buy rules:", font=("Helvetica", 11, "bold")).pack(side="left")
         ttk.Checkbutton(bg, text="Breakout", variable=self.ed_buy["breakout"]).pack(side="left")
         ttk.Checkbutton(bg, text="All-MAs", variable=self.ed_buy["ma"]).pack(side="left")
+        sg = ttk.Frame(right);
+        sg.grid(row=10, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(sg, text="Direction:", font=("Helvetica", 11, "bold")).pack(side="left")
+        ttk.Checkbutton(sg, text="CALL", variable=self.ed_side["CALL"]).pack(side="left")
+        ttk.Checkbutton(sg, text="PUT", variable=self.ed_side["PUT"]).pack(side="left")
 
         ttk.Label(right, text="Selling rules (apply instantly):",
-                  font=("Helvetica", 11, "bold")).grid(row=10, column=0, sticky="w", pady=(6, 0))
+                  font=("Helvetica", 11, "bold")).grid(row=11, column=0, sticky="w", pady=(6, 0))
         self.live_checks = {}
         eg = ttk.Frame(right);
-        eg.grid(row=11, column=0, sticky="w")
+        eg.grid(row=12, column=0, sticky="w")
         for i, (key, _text) in enumerate(EXIT_ROWS):
             v = tk.BooleanVar(value=True)
             self.live_checks[key] = v
@@ -1549,12 +1560,12 @@ class BotGUI(tk.Tk):
                 row=i // 2, column=i % 2, sticky="w")
 
         ttk.Button(right, text="✓ APPLY STRATEGY CHANGES", command=self._apply_edit).grid(
-            row=12, column=0, sticky="ew", ipady=5, pady=(8, 2))
+            row=13, column=0, sticky="ew", ipady=5, pady=(8, 2))
         ttk.Label(right, text="Click a monitor row to load its settings. Expiry/Strike apply "
                               "before the first entry; range can't change once locked; to move "
                               "an existing TP order use the limit-sell box above.",
                   foreground="#555", wraplength=330, justify="left").grid(
-            row=13, column=0, sticky="w", pady=(6, 0))
+            row=14, column=0, sticky="w", pady=(6, 0))
 
     def _on_mon_select(self, _e=None):
         eng = self._sel_engine()
@@ -1573,12 +1584,16 @@ class BotGUI(tk.Tk):
             self.ed_custom_tp.set(f"{tp_pct:g}")
         self.ed_buy["breakout"].set(bool(cfg.buy_rule_breakout))
         self.ed_buy["ma"].set(bool(cfg.buy_rule_ma))
+        _side = getattr(cfg, "only_side", "BOTH")
+        self.ed_side["CALL"].set(_side in ("CALL", "BOTH"))
+        self.ed_side["PUT"].set(_side in ("PUT", "BOTH"))
         self.ed_expiry.set("")
         self.ed_strike.set("")
         for key, var in self.live_checks.items():
             var.set(bool(eng.gui_rules.get(key, True)))
         self.mon_status.configure(
-            text=f"{eng.symbol}: {cfg.opening_minutes}m | TP {cfg.tp_pct * 100:g}% | editing live")
+            text=f"{eng.symbol}: {cfg.opening_minutes}m | TP {cfg.tp_pct * 100:g}% "
+                 f"| dir {getattr(cfg, 'only_side', 'BOTH')} | editing live")
 
     def _live_toggle(self):
         eng = self._sel_engine()
@@ -1643,6 +1658,15 @@ class BotGUI(tk.Tk):
             buy = {k: bool(v.get()) for k, v in self.ed_buy.items()}
             if not any(buy.values()):
                 raise ValueError("tick at least one buying rule")
+            if self.ed_side["CALL"].get() and self.ed_side["PUT"].get():
+                side = "BOTH"
+            elif self.ed_side["CALL"].get():
+                side = "CALL"
+            elif self.ed_side["PUT"].get():
+                side = "PUT"
+            else:
+                raise ValueError("tick CALL, PUT or both — a direction-less "
+                                 "row must not run")
             expiry = self.ed_expiry.get().strip()[:10]
             strike = (float(self.ed_strike.get().strip())
                       if self.ed_strike.get().strip() else None)
@@ -1655,7 +1679,8 @@ class BotGUI(tk.Tk):
             messagebox.showerror("Invalid settings", "check budget/strike/OM/TP numbers")
             return
         self.cmd_q.put(("EDIT", eng, {"budget": budget, "om": om, "tp": tp,
-                                      "buy": buy, "expiry": expiry, "strike": strike}))
+                                      "buy": buy, "expiry": expiry, "strike": strike,
+                                      "side": side}))
         self._log(f"{eng.symbol}: strategy change queued — applied on the engine's next poll.")
 
     def _trading_layout(self):

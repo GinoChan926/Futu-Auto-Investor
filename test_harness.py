@@ -1929,7 +1929,8 @@ def run_gui_tests(app):
             expect(any("side=" in x for x in _tap_msgs), "banner missing side=")  # _TAP-ASSERT
             app.cmd_q.put(("EDIT", eng, {"budget": 500.0, "om": 5, "tp": 0.38,
                                          "buy": {"breakout": True, "ma": True},
-                                         "expiry": "", "strike": None}))
+                                         "expiry": "", "strike": None,
+                                         "side": "PUT"}))
             for _ in range(60):
                 _time.sleep(0.05)
                 if abs(eng.cfg.tp_pct - 0.38) < 1e-9:
@@ -1937,6 +1938,8 @@ def run_gui_tests(app):
             print(f"[wk3] EDIT applied tp={eng.cfg.tp_pct}; warping to 12:06")
             expect(abs(eng.cfg.tp_pct - 0.38) < 1e-9,
                    "mid-session EDIT not applied by the worker loop")
+            expect(eng.cfg.only_side == "PUT",
+                   "mid-session direction EDIT not applied to only_side")
             state["t"] = datetime(2025, 11, 24, 12, 6, 0, tzinfo=TZ_NY)
             tr = FakeGUITrader.instances[-1]
             for _ in range(100):
@@ -2446,7 +2449,15 @@ def p3_resolve_acc():
     expect(saw("using account acc_id=111"), "resolve log")
     tr2 = p3_trader(tc=P3TC(acc=acc));
     tr2.cfg.trd_env = bot.TrdEnv.REAL
-    expect(tr2._resolve_acc_id() == 111, "no REAL row → first-row fallback")
+    try:
+        tr2._resolve_acc_id()
+        expect(False, "no REAL row should raise RuntimeError (P-M1)")
+    except RuntimeError:
+        expect(True, "no REAL row → RuntimeError (P-M1 contract)")
+    acc2 = pd.DataFrame([{"acc_id": 111, "trd_env": "SIMULATE"},
+                         {"acc_id": 333, "trd_env": "REAL"}])
+    tr3 = p3_trader(tc=P3TC(acc=acc2)); tr3.cfg.trd_env = bot.TrdEnv.REAL
+    expect(tr3._resolve_acc_id() == 333, "REAL env match → REAL acc_id")
     expect(p3_trader(tc=P3TC(raise_get=True))._resolve_acc_id() == 0, "exception → 0")
     expect(p3_trader(tc=P3TC(ret="ERR"))._resolve_acc_id() == 0, "RET!=OK → 0")
     expect(p3_trader(tc=P3TC(acc=None))._resolve_acc_id() == 0, "empty acc → 0")
@@ -4146,7 +4157,15 @@ def p3_resolve_acc():
     expect(tr._resolve_acc_id() == 111, "env match → acc_id")
     expect(saw("using account acc_id=111"), "resolve log")
     tr2 = p3_trader(tc=P3TC(acc=acc)); tr2.cfg.trd_env = bot.TrdEnv.REAL
-    expect(tr2._resolve_acc_id() == 111, "no env match → first-row fallback")
+    try:
+        tr2._resolve_acc_id()
+        expect(False, "no REAL row should raise RuntimeError (P-M1)")
+    except RuntimeError:
+        expect(True, "no REAL row → RuntimeError (P-M1 contract)")
+    acc2 = pd.DataFrame([{"acc_id": 111, "trd_env": "SIMULATE"},
+                         {"acc_id": 333, "trd_env": "REAL"}])
+    tr3 = p3_trader(tc=P3TC(acc=acc2)); tr3.cfg.trd_env = bot.TrdEnv.REAL
+    expect(tr3._resolve_acc_id() == 333, "REAL env match → REAL acc_id")
     expect(p3_trader(tc=P3TC(raise_get=True))._resolve_acc_id() == 0, "exception → 0")
     expect(p3_trader(tc=P3TC(ret="ERR"))._resolve_acc_id() == 0, "RET!=OK → 0")
     expect(p3_trader(tc=P3TC(acc=None))._resolve_acc_id() == 0, "empty acc → 0")
