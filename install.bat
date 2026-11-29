@@ -8,22 +8,41 @@ echo             + Futu OpenD (auto-download, manual fallback)
 echo ============================================================
 echo.
 
+rem ==== [1/5] find a REAL Python (defeats the Microsoft Store stub:
+rem         the stub also answers "where python", but its --version
+rem         output never contains "Python 3") ====
 set "PY="
-where py >nul 2>nul && set "PY=py -3"
-if not defined PY where python >nul 2>nul && set "PY=python"
+where py >nul 2>nul
+if not errorlevel 1 (
+  py -3 --version 2>nul | find /I "Python 3" >nul && set "PY=py -3"
+)
+if not defined PY (
+  where python >nul 2>nul
+  if not errorlevel 1 (
+    python --version 2>nul | find /I "Python 3" >nul && set "PY=python"
+  )
+)
 
 if not defined PY (
   echo [1/5] Python not found - installing...
-  winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements
+  winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements --override "/quiet InstallAllUsers=0 PrependPath=1 Include_tcltk=1 Include_test=0 Include_launcher=1"
   if errorlevel 1 (
     echo winget unavailable - downloading python.org installer...
     curl -L -o "%TEMP%\python-setup.exe" https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe
-    "%TEMP%\python-setup.exe" /quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_launcher=1
+    "%TEMP%\python-setup.exe" /quiet InstallAllUsers=0 PrependPath=1 Include_tcltk=1 Include_test=0 Include_launcher=1
     del "%TEMP%\python-setup.exe"
   )
   set "PATH=%PATH%;%LocalAppData%\Programs\Python\Python312;%LocalAppData%\Programs\Python\Python312\Scripts;C:\Program Files\Python312;C:\Program Files\Python312\Scripts;%LocalAppData%\Programs\Python\Launcher"
-  where py >nul 2>nul && set "PY=py -3"
-  if not defined PY where python >nul 2>nul && set "PY=python"
+  where py >nul 2>nul
+  if not errorlevel 1 (
+    py -3 --version 2>nul | find /I "Python 3" >nul && set "PY=py -3"
+  )
+  if not defined PY (
+    where python >nul 2>nul
+    if not errorlevel 1 (
+      python --version 2>nul | find /I "Python 3" >nul && set "PY=python"
+    )
+  )
 )
 if not defined PY (
   echo.
@@ -38,9 +57,18 @@ echo [1/5] Python OK:
 echo [2/5] checking tkinter...
 %PY% -c "import tkinter" 2>nul
 if errorlevel 1 (
-  echo ERROR: tkinter missing. Re-run the Python installer and keep tcl/tk ticked.
-  pause
-  exit /b 1
+  echo tkinter missing - attempting auto-repair via python.org installer...
+  curl -L -o "%TEMP%\python-setup.exe" https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe
+  "%TEMP%\python-setup.exe" /quiet InstallAllUsers=0 PrependPath=1 Include_tcltk=1 Include_test=0 Include_launcher=1
+  del "%TEMP%\python-setup.exe" 2>nul
+  %PY% -c "import tkinter" 2>nul
+  if errorlevel 1 (
+    echo ERROR: tkinter still missing after repair. Close this window, wait
+    echo 30 seconds, run install.bat again. If it persists, reinstall Python
+    echo from python.org manually and keep "tcl/tk and IDLE" ticked.
+    pause
+    exit /b 1
+  )
 )
 echo       tkinter OK
 
@@ -62,10 +90,13 @@ rem NOTE: if the link contains % signs, write each as %% in this file.
 set "OPENURL="
 set "OPENPAGE=https://www.futunn.com/hk/download/OpenAPI"
 set "OPEND=C:\Program Files (x86)\mai.OpenD\OpenD.exe"
+if not exist "%OPEND%" set "OPEND=C:\Program Files\mai.OpenD\OpenD.exe"
+if not exist "%OPEND%" set "OPEND=%LocalAppData%\mai.OpenD\OpenD.exe"
 if not exist "%OPEND%" set "OPEND=%LocalAppData%\Programs\OpenD\OpenD.exe"
 if not exist "%OPEND%" set "OPEND=C:\Program Files\OpenD\OpenD.exe"
 if exist "%OPEND%" goto opend_have
-tasklist /FI "IMAGENAME eq OpenD.exe" 2>nul | find /I "OpenD.exe" >nul
+tasklist /FI "IMAGENAME eq OpenD.exe" 2>nul | find /I "opend" >nul
+if errorlevel 1 tasklist 2>nul | find /I "opend" >nul
 if not errorlevel 1 goto opend_running_unknown
 echo [4/5] OpenD not found - downloading...
 if "%OPENURL%"=="" goto opend_manual

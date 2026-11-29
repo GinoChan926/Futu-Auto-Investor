@@ -3,31 +3,38 @@ cd /d "%~dp0"
 set "PATH=%PATH%;%LocalAppData%\Programs\Python\Python312;%LocalAppData%\Programs\Python\Python312\Scripts;C:\Program Files\Python312;C:\Program Files\Python312\Scripts"
 
 rem ==== keep the PC awake while the bot may run unattended ====
-rem (displays can still sleep; only system standby matters for the ticker)
 powercfg /change standby-timeout-ac 0 >nul 2>nul
-powercfg /change standby-timeout-dc 0 >nul 2>nul
 powercfg /change monitor-timeout-ac 15 >nul 2>nul
 
-rem ==== OpenD location — adjust once if your install path differs ====
+rem ==== locate OpenD (exe name may be OpenD.exe or FutuOpenD.exe) ====
 set "OPEND=C:\Program Files (x86)\mai.OpenD\OpenD.exe"
+if not exist "%OPEND%" set "OPEND=C:\Program Files\mai.OpenD\OpenD.exe"
+if not exist "%OPEND%" set "OPEND=%LocalAppData%\mai.OpenD\OpenD.exe"
 if not exist "%OPEND%" set "OPEND=%LocalAppData%\Programs\OpenD\OpenD.exe"
 if not exist "%OPEND%" set "OPEND=C:\Program Files\OpenD\OpenD.exe"
 
-tasklist /FI "IMAGENAME eq OpenD.exe" 2>nul | find /I "OpenD.exe" >nul
-if errorlevel 1 (
-  if not exist "%OPEND%" (
-    echo ERROR: OpenD not found at any known path and not running.
-    echo Edit the OPEND path at the top of this file, or run install.bat.
-    pause
-    exit /b 1
-  )
-  echo Starting OpenD...
-  start "" "%OPEND%"
-  echo If a login window appears: log in once and tick REMEMBER / AUTO-LOGIN.
-) else (
-  echo OpenD already running.
-)
+tasklist /FI "IMAGENAME eq OpenD.exe" 2>nul | find /I "opend" >nul
+if errorlevel 1 tasklist 2>nul | find /I "opend" >nul
+if not errorlevel 1 goto opend_ok
 
+if not exist "%OPEND%" (
+  echo OpenD.exe was not found at a known path.
+  set /p "OPEND=Paste the FULL path to OpenD.exe (or FutuOpenD.exe) and press Enter: "
+)
+if not exist "%OPEND%" (
+  echo That path does not exist - check it and run start_gui.bat again.
+  pause
+  exit /b 1
+)
+echo Starting OpenD...
+start "" "%OPEND%"
+echo If a login window appears: log in once and tick REMEMBER / AUTO-LOGIN.
+goto wait_port
+
+:opend_ok
+echo OpenD already running.
+
+:wait_port
 echo Waiting for OpenD to listen on 127.0.0.1:11111 ...
 set /a tries=0
 :waitloop
