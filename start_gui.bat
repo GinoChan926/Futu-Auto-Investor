@@ -2,6 +2,12 @@
 cd /d "%~dp0"
 set "PATH=%PATH%;%LocalAppData%\Programs\Python\Python312;%LocalAppData%\Programs\Python\Python312\Scripts;C:\Program Files\Python312;C:\Program Files\Python312\Scripts"
 
+rem ==== keep the PC awake while the bot may run unattended ====
+rem (displays can still sleep; only system standby matters for the ticker)
+powercfg /change standby-timeout-ac 0 >nul 2>nul
+powercfg /change standby-timeout-dc 0 >nul 2>nul
+powercfg /change monitor-timeout-ac 15 >nul 2>nul
+
 rem ==== OpenD location — adjust once if your install path differs ====
 set "OPEND=C:\Program Files (x86)\mai.OpenD\OpenD.exe"
 if not exist "%OPEND%" set "OPEND=%LocalAppData%\Programs\OpenD\OpenD.exe"
