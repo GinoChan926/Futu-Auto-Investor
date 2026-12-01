@@ -98,7 +98,7 @@ class TradeRow:
 
     @property
     def strike_txt(self):
-        return f"{self.strike:.2f}" if self.strike else "AUTO"
+        return f"{self.strike:.3f}" if self.strike else "AUTO"
 
     @property
     def buy_txt(self):
@@ -652,7 +652,7 @@ class BotGUI(tk.Tk):
         strike = float(vals[0])
         self._update_est()
         self.pick_label.configure(
-            text=f"Strike {strike:.2f} pinned — side decided by the signal "
+            text=f"Strike {strike:.3f} pinned — side decided by the signal "
                  f"(LONG→CALL / SHORT→PUT). {self.est_var.get()}")
 
     def _on_chain_click(self, event):
@@ -1432,7 +1432,10 @@ class BotGUI(tk.Tk):
                 pass
         entry, qty = _f(pos.get("entry_price")), int(pos.get("qty") or 0)
         mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else last
-        pnl = (mid - entry) / entry * 100 if (entry > 0 and mid > 0 and qty) else 0.0
+        if entry > 0 and mid > 0 and qty:
+            pnl = (mid - entry) / entry * 100
+        else:
+            pnl = getattr(eng, "last_exit_pct", None)
         return {"symbol": eng.symbol, "state": eng.state, "pos": eng.position is not None,
                 "dir": pos.get("direction", ""), "oc": oc or "—", "qty": qty,
                 "entry": entry, "tp": _f(pos.get("tp_price")), "bid": bid, "ask": ask,
@@ -1682,6 +1685,22 @@ class BotGUI(tk.Tk):
                                       "buy": buy, "expiry": expiry, "strike": strike,
                                       "side": side}))
         self._log(f"{eng.symbol}: strategy change queued — applied on the engine's next poll.")
+        # SYNC-BACK: the trade-list row is tomorrow's launch manifest — write
+        # the edit into it (main thread: rows are read only by main-thread
+        # code) so the next session's auto-start inherits today's changes.
+        row = next((r for r in self.cart if r.symbol == eng.symbol), None)
+        if row is not None:
+            row.budget, row.tp, row.om, row.side = budget, tp, om, side
+            row.buy = dict(buy)
+            if expiry:
+                row.expiry = expiry
+            if strike is not None:
+                row.strike = strike
+            if self.cart_tree.exists(row.iid):
+                self.cart_tree.item(row.iid, values=(
+                    row.symbol, row.expiry, row.strike_txt, f"{row.om}m",
+                    f"{row.tp * 100:g}%", f"${row.budget:.0f}", row.side))
+            self._log(f"{eng.symbol}: trade list updated — next session inherits it.")
 
     def _trading_layout(self):
         """START pressed: grow the log for session-watching, paid for by the
@@ -1780,7 +1799,7 @@ class BotGUI(tk.Tk):
                     f"{snap['tp']:.2f}" if snap["tp"] else "—",
                     f"{snap['bid']:.2f}" if snap["bid"] else "—",
                     f"{snap['ask']:.2f}" if snap["ask"] else "—",
-                    f"{snap['pnl']:+.1f}%" if snap["pos"] else "—",
+                    f"{snap['pnl']:+.1f}%" if snap["pnl"] is not None else "—",
                     f"{snap['stock']:.2f}" if snap["stock"] else "—")
             sym = snap["symbol"]
             if sym in open_items:

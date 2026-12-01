@@ -147,7 +147,18 @@ def fetch_history(qc, code, start, end, ktype=KLType.K_1M) -> pd.DataFrame:
         df["time_key"] = df["time_key"] - pd.Timedelta(minutes=1)
     for c in ("open", "high", "low", "close", "volume"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
-    return df[COLS].dropna().sort_values("time_key").reset_index(drop=True)
+    # the live (forming) minute row shares its raw stamp with the just-closed
+    # bar — OpenD emits the forming row FIRST, so keep="last" evicts it and
+    # keeps the completed bar (zero delay; ORCL/SOFI evidence 2026-11-30)
+    dup = df["time_key"].duplicated(keep=False)
+    for tk in df.loc[dup, "time_key"].drop_duplicates():
+        pair = df[df["time_key"] == tk]
+        logging.getLogger(code).warning(
+            "duplicate stamp %s — kept close=%s dropped close=%s "
+            "(forming-first assumption; verify vs chart)",
+            tk, pair["close"].iloc[-1], pair["close"].iloc[0])
+    return (df.drop_duplicates("time_key", keep="last")[COLS].dropna()
+            .sort_values("time_key").reset_index(drop=True))
 
 
 def load_warmup(qc, code, now_et, days=3) -> pd.DataFrame:
@@ -730,6 +741,7 @@ class Trader:
                 pass
             entry = float(pos.get("entry_price") or 0)
             if px and entry > 0:
+                pos["exit_price"] = px
                 pnl = (px - entry) * 100 * qty
                 self.log.info("[DRY] MARKET close %s x%s @ ~%.2f (%s) | P/L ≈ %+.0f USD "
                               "(%+.1f%% vs entry %.2f)",
@@ -745,6 +757,7 @@ class Trader:
             ok, avg = self.wait_filled(oid, self.cfg.max_order_wait_sec)
             entry = float(pos.get("entry_price") or 0)
             if ok and avg and entry > 0:
+                pos["exit_price"] = float(avg)
                 pnl = (float(avg) - entry) * 100 * qty
                 self.log.info("CLOSED %s x%s @ %.2f (%s) | P/L %+.0f USD",
                               code, qty, float(avg), reason, pnl)
@@ -839,7 +852,7 @@ class SymbolEngine:
         sess = ind[(ind["time_key"] >= open_dt) & (ind["time_key"] < close_dt)].reset_index(drop=True)
         if not len(sess):
             return
-        self.last_close = round(float(sess["close"].iloc[-1]), 2)
+        self.last_close = round(float(sess["close"].iloc[-1]), 3)
 
         if self.H is None:
             rng = sess[sess["time_key"] < self.range_end]
@@ -850,7 +863,7 @@ class SymbolEngine:
                 self._range_bars = self.cfg.opening_minutes
                 if self.R <= 0:
                     return self.disable("zero opening range")
-                self.log.info("opening range (%dmin): H=%.2f L=%.2f R=%.2f",
+                self.log.info("opening range (%dmin): H=%.3f L=%.3f R=%.3f",
                               self.cfg.opening_minutes, self.H, self.L, self.R)
             else:
                 self._range_bars = len(rng)
@@ -909,7 +922,7 @@ class SymbolEngine:
         # one-time log: trigger prices for both sides (strike picked at entry)
         if not self._lock_logged:
             self._lock_logged = True
-            self.log.info("range locked — CALL trigger %.2f / PUT trigger %.2f "
+            self.log.info("range locked — CALL trigger %.3f / PUT trigger %.3f "
                           "(nearest strike auto-picked at entry%s)",
                           H + self.cfg.trigger_frac * R, L - self.cfg.trigger_frac * R,
                           "; GUI pin overrides" if self.cfg.strike_target is not None else "")
@@ -981,7 +994,7 @@ class SymbolEngine:
                 (self.cfg.only_side == "CALL") != (direction == LONG):
             self.log.info("signal %s ignored (only_side=%s)", direction, self.cfg.only_side)
             return
-        self.log.info("*** %s ENTRY signal at %s (close %.2f) ***",
+        self.log.info("*** %s ENTRY signal at %s (close %.3f) ***",
                       direction, bar.time_key, bar.close)
 
         # strike selection: GUI pin overrides; otherwise nearest strike to
@@ -994,7 +1007,7 @@ class SymbolEngine:
                 tgt = (self.H + self.cfg.strike_target_frac * self.R if direction == LONG
                        else self.L - self.cfg.strike_target_frac * self.R)
                 cfg = replace(cfg, strike_target=float(tgt))
-                self.log.info("auto strike target %.2f (%s, %.1fR off range edge) — "
+                self.log.info("auto strike target %.3f (%s, %.1fR off range edge) — "
                               "nearest strike picked at entry", tgt,
                               "CALL" if direction == LONG else "PUT",
                               self.cfg.strike_target_frac)
@@ -1334,6 +1347,7 @@ class SymbolEngine:
         entry = float(pos.get("entry_price") or 0)
         n = int(dq or pos.get("qty") or 0)
         if px and px > 0 and entry > 0 and n > 0:
+            pos["exit_price"] = px
             pl = round((px - entry) * n * 100)
             self.log.info("CLOSED %s x%d @ %.2f (take-profit filled while monitoring) "
                           "| P/L %s%d USD", pos.get("option_code"), n, px,
@@ -1342,7 +1356,12 @@ class SymbolEngine:
             self.log.info("TP order %s fill details unavailable — see order list", oid)
 
     def _after_close(self, reason=""):
-        self.position = None          # stop touch/exit/TP monitors from re-firing
+        _pos = self.position or {}
+        _entry = float(_pos.get("entry_price") or 0)
+        _px = _pos.get("exit_price")
+        if _entry > 0 and _px:
+            self.last_exit_pct = (float(_px) / _entry - 1) * 100
+        self.position = None  # stop touch/exit/TP monitors from re-firing
         self.state = "DONE"
         self.log.info("%s position closed (%s) — DONE, no more entries today",
                       self.code, reason)
@@ -1375,9 +1394,9 @@ class SymbolEngine:
             rng = f"range: {self._range_bars}/{self.cfg.opening_minutes} bars"
             trigs = ""
         else:
-            rng = f"H={self.H:.2f} L={self.L:.2f} R={self.R:.2f}"
-            trigs = (f" | triggers ↑{self.H + self.cfg.trigger_frac * self.R:.2f}"
-                     f" ↓{self.L - self.cfg.trigger_frac * self.R:.2f}")
+            rng = f"H={self.H:.3f} L={self.L:.3f} R={self.R:.3f}"
+            trigs = (f" | triggers ↑{self.H + self.cfg.trigger_frac * self.R:.3f}"
+                     f" ↓{self.L - self.cfg.trigger_frac * self.R:.3f}")
         armed = ""
         if self.state == "SCANNING" and self.confirm_dir:
             armed = f" | armed: {self.confirm_dir} since {self.confirm_time.strftime('%H:%M')}"
