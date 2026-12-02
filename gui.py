@@ -1332,7 +1332,10 @@ class BotGUI(tk.Tk):
                         if eng.position is not None:
                             eng.eod_flat()
                     self.status_q.put(("log", "12:00 ET — hard flatten executed."))
-                time.sleep(cfg0.poll_sec)
+                # minute-aligned cadence (mirrors main.py CLI loop)
+                _sl = cfg0.poll_sec
+                _sl = ((1 - int(time.time())) % _sl) or _sl
+                time.sleep(_sl)
         except Exception as e:
             self.status_q.put(("log", f"ENGINE CRASHED: {e}"))
         finally:

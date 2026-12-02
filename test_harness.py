@@ -369,8 +369,8 @@ def t_confirm_then_trigger_long():
     expect(eng.confirm_dir == "LONG" and eng.confirm_time == ts(35),
            f"confirm state: {eng.confirm_dir}@{eng.confirm_time}")
     expect(not tr.open_calls, "entered on the confirm bar (must wait)")
-    # threshold bar: high == H+0.1R exactly (>= inclusive), bullish, close ≥ mid
-    eng.on_bar(ns(ts(36), 100.1, 100.2, 100.0, 100.15), aware(9, 37))
+    # threshold bar: close == H+0.1R exactly (>= inclusive), bullish, close >= own mid
+    eng.on_bar(ns(ts(36), 100.1, 100.2, 100.0, 100.2), aware(9, 37))
     expect(len(tr.open_calls) == 1 and tr.open_calls[0][1] == "LONG",
            f"entries: {tr.open_calls}")
     expect(saw("ENTRY signal"), "no ENTRY signal log")
@@ -401,7 +401,7 @@ def t_short_mirror():
     lock_range(eng)
     eng.on_bar(ns(ts(35), 97.9, 98.1, 97.6, 97.7), aware(9, 36))
     expect(eng.confirm_dir == "SHORT", f"confirm: {eng.confirm_dir}")
-    eng.on_bar(ns(ts(36), 97.85, 97.9, 97.799, 97.82), aware(9, 37))
+    eng.on_bar(ns(ts(36), 97.85, 97.9, 97.799, 97.8), aware(9, 37))
     expect(len(tr.open_calls) == 1 and tr.open_calls[0][1] == "SHORT",
            f"short entries: {tr.open_calls}")
 
@@ -414,7 +414,7 @@ def t_last_cross_wins_flip():
     expect(eng.confirm_dir == "LONG", "no LONG confirm")
     eng.on_bar(ns(ts(36), 98.1, 98.2, 97.7, 97.8), aware(9, 37))
     expect(eng.confirm_dir == "SHORT", f"flip failed: {eng.confirm_dir}")
-    eng.on_bar(ns(ts(37), 97.85, 97.9, 97.79, 97.82), aware(9, 38))
+    eng.on_bar(ns(ts(37), 97.85, 97.9, 97.79, 97.8), aware(9, 38))
     expect(len(tr.open_calls) == 1 and tr.open_calls[0][1] == "SHORT",
            "flipped arm produced no SHORT entry")
 
@@ -439,7 +439,7 @@ def t_trend_blocks_entry():
     # trigger 條件全部達標( bullish / high≥100.2 / close≥mid ),唯一 blocker
     # 係 close 100.15 < ema9 100.30 → trend gate;high 100.2 < 101.0 唔會
     # 誤觸 over-extension
-    eng.on_bar(ns(ts(36), 100.1, 100.2, 100.0, 100.15,
+    eng.on_bar(ns(ts(36), 100.1, 100.2, 100.0, 100.2,
                   ema9=100.30, ema21=99.0, ema200=98.0,
                   ma50=97.0, ma100=96.0, ma250=95.0), aware(9, 37))
     expect(not tr.open_calls, "entered despite trend filter")
@@ -452,7 +452,7 @@ def t_over_extension_kill():
     lock_range(eng)                            # H=100 → kill line 101.0 strict
     eng.on_bar(ns(ts(35), 100.5, 100.99, 100.2, 100.8), aware(9, 36))
     expect(eng.state == "SCANNING", f"killed below the strict line: {eng.state}")
-    eng.on_bar(ns(ts(36), 100.9, 101.01, 100.5, 100.9), aware(9, 37))
+    eng.on_bar(ns(ts(36), 100.9, 101.01, 100.5, 101.01), aware(9, 37))
     expect(eng.disabled_reason is not None, "no disable past H+0.5R")
     eng.on_bar(ns(ts(37), 100.9, 101.0, 100.5, 100.9), aware(9, 38))
     expect(not tr.open_calls, "dead engine still entered")
@@ -464,7 +464,7 @@ def t_only_side_filter():
     eng = mk_engine(only_side="CALL", trader=tr)
     lock_range(eng)
     eng.confirm_dir, eng.confirm_time = "SHORT", ts(35)
-    eng.on_bar(ns(ts(36), 97.85, 97.9, 97.79, 97.82), aware(9, 37))
+    eng.on_bar(ns(ts(36), 97.85, 97.9, 97.79, 97.8), aware(9, 37))
     expect(not tr.open_calls, "PUT signal traded while only_side=CALL")
     expect(saw("ignored (only_side"), "no only_side ignore log")
 
@@ -476,7 +476,7 @@ def t_one_trade_per_day():
     lock_range(eng)
     eng.traded_today = True
     eng.confirm_dir, eng.confirm_time = "LONG", ts(35)
-    eng.on_bar(ns(ts(36), 100.1, 100.2, 100.0, 100.15), aware(9, 37))
+    eng.on_bar(ns(ts(36), 100.1, 100.2, 100.0, 100.2), aware(9, 37))
     expect(not tr.open_calls, "second trade allowed")
     expect(saw("already traded today"), "no one-trade-per-day log")
 
@@ -488,7 +488,7 @@ def t_noquote_stays_scanning():
     eng = mk_engine(trader=tr)
     lock_range(eng)
     eng.confirm_dir, eng.confirm_time = "LONG", ts(35)
-    eng.on_bar(ns(ts(36), 100.1, 100.2, 100.0, 100.15), aware(9, 37))
+    eng.on_bar(ns(ts(36), 100.1, 100.2, 100.0, 100.2), aware(9, 37))
     expect(eng.state == "SCANNING", f"state after NoQuoteSkip: {eng.state}")
     expect(not eng.traded_today, "day burned on a skipped entry")
     expect(saw("staying SCANNING"), "no staying-SCANNING log")
@@ -501,7 +501,7 @@ def t_chainfail_stays_scanning():
     eng = mk_engine(trader=tr)
     lock_range(eng)
     eng.confirm_dir, eng.confirm_time = "LONG", ts(35)
-    eng.on_bar(ns(ts(36), 100.1, 100.2, 100.0, 100.15), aware(9, 37))
+    eng.on_bar(ns(ts(36), 100.1, 100.2, 100.0, 100.2), aware(9, 37))
     expect(not tr.open_calls, "chain fail still opened a position")
     expect(eng.state == "SCANNING", f"state: {eng.state}")
     expect(saw("option resolve failed"), "no resolve-failed log")
@@ -513,7 +513,7 @@ def t_entry_backoff():
     lock_range(eng)
     eng.confirm_dir, eng.confirm_time = "LONG", ts(35)
     eng._entry_backoff_until = bot.datetime.now() + timedelta(seconds=90)
-    eng.on_bar(ns(ts(36), 100.1, 100.2, 100.0, 100.15), aware(9, 37))
+    eng.on_bar(ns(ts(36), 100.1, 100.2, 100.0, 100.2), aware(9, 37))
     expect(not tr.open_calls, "entry fired during 90s backoff")
     eng._entry_backoff_until = bot.datetime.now() - timedelta(seconds=1)
     eng.on_bar(ns(ts(37), 100.1, 100.3, 100.0, 100.2), aware(9, 38))
@@ -1277,8 +1277,8 @@ def t_abort_low():
     tr = FakeTrader()
     eng = mk_engine(trader=tr)
     lock_range(eng)
-    eng.on_bar(ns(ts(50), 100.0, 100.2, 96.0, 100.1), aware(9, 51))
-    expect("over-extended: low" in (eng.disabled_reason or ""),
+    eng.on_bar(ns(ts(50), 100.0, 100.2, 96.0, 96.5), aware(9, 51))
+    expect("over-extended: close" in (eng.disabled_reason or ""),
            f"abort reason: {eng.disabled_reason}")
     expect(eng.state == "DONE", "abort disables")
     expect(saw("no more trades today"), "abort log")
@@ -1336,9 +1336,7 @@ def t_rule4_fire_two_closes():
     b = ns(ts(45), 101.0, 101.1, 99.4, 99.5, ema21=98.0, ema9=98.5,
            ma30=98.0, ma50=100.0, ma100=96.0)
     eng.on_bar(b, aware(9, 46))
-    expect(eng.cnt_50 == 1 and not tr.close_calls, "rule 4 fired after one close")
-    eng.on_bar(b, aware(9, 47))
-    expect(len(tr.close_calls) == 1, "rule 4 did not fire on 2nd close")
+    expect(len(tr.close_calls) == 1, "rule 4 did not fire on first close")
     expect(saw("50MA"), "no rule-4 reason")
 
 
@@ -1349,15 +1347,7 @@ def t_rearm_ma50_range_resets():
     lock_range(eng)
     enter_position(eng, tr)
     eng.protection_until = bot.datetime.now() - timedelta(seconds=1)
-    b = ns(ts(45), 101.0, 101.1, 99.4, 99.5, ema21=98.0, ema9=98.5,
-           ma30=98.0, ma50=100.0, ma100=96.0)
-    eng.on_bar(b, aware(9, 46))
-    expect(eng.cnt_50 == 1, "cnt_50 setup failed")
-    eng.gui_rules["ma50"] = False
-    eng.on_bar(b, aware(9, 47))
-    expect(eng.cnt_50 == 0, f"ma50 re-arm reset missing: {eng.cnt_50}")
-    expect(saw("re-armed"), "no ma50 re-arm log")
-    clear_logs()
+    eng.gui_rules["ma50"] = False   # rule 4 is single-close now — keep off; re-arm test = range only
     b2 = ns(ts(48), 101.0, 101.1, 97.4, 97.5, ema21=98.0, ema9=98.5,
             ma30=98.0, ma50=100.0, ma100=96.0)
     eng.on_bar(b2, aware(9, 48))
@@ -1365,6 +1355,7 @@ def t_rearm_ma50_range_resets():
     eng.gui_rules["range"] = False
     eng.on_bar(b2, aware(9, 49))
     expect(eng.cnt_rng == 0, f"range re-arm reset missing: {eng.cnt_rng}")
+    expect(saw("re-armed"), "no range re-arm log")
 
 
 def t_short_rule4_two_closes():
@@ -1377,9 +1368,7 @@ def t_short_rule4_two_closes():
     b = ns(ts(45), 99.0, 100.6, 98.9, 100.5, ema21=90.0, ema9=90.0,
            ma30=90.0, ma50=100.0, ma100=102.0)
     eng.on_bar(b, aware(9, 46))
-    expect(eng.cnt_50 == 1 and not tr.close_calls, "SHORT rule 4 fired early")
-    eng.on_bar(b, aware(9, 47))
-    expect(len(tr.close_calls) == 1, "SHORT rule 4 did not fire on 2nd close")
+    expect(len(tr.close_calls) == 1, "SHORT rule 4 did not fire on first close")
     expect(saw("50MA"), "no SHORT rule-4 reason")
 
 
@@ -1391,7 +1380,7 @@ def t_short_rule5_fire():
     enter_position(eng, tr, direction="SHORT")
     eng.protection_until = bot.datetime.now() - timedelta(seconds=1)
     b = ns(ts(45), 99.0, 100.6, 98.9, 100.5, ema21=90.0, ema9=90.0,
-           ma30=90.0, ma50=90.0, ma100=100.0)
+           ma30=90.0, ma50=101.0, ma100=100.0)
     eng.on_bar(b, aware(9, 46))
     expect(len(tr.close_calls) == 1, "SHORT rule 5 did not fire")
     expect(saw("100MA"), "no SHORT rule-5 reason")
@@ -1556,6 +1545,7 @@ def t_loss_rules_frozen_then_armed():
 
 def t_rule4_counts_start_post_window():
     tr = FakeTrader()
+    tr.snap = {"bid_price": 0.50, "last_price": 0.50}
     eng = mk_engine(trader=tr)
     lock_range(eng)
     enter_position(eng, tr)
@@ -1563,11 +1553,11 @@ def t_rule4_counts_start_post_window():
     b = ns(ts(45), 101.0, 101.1, 99.4, 99.5, ema21=98.0, ema9=98.5,
            ma30=98.0, ma50=100.0, ma100=96.0)
     eng.on_bar(b, aware(9, 46))
-    expect(eng.cnt_50 == 0, f"cnt_50 counted in window: {eng.cnt_50}")
+    expect(not tr.close_calls, "rule 4 fired INSIDE the window")
     eng.protection_until = bot.datetime.now() - timedelta(seconds=1)
     eng.on_bar(b, aware(9, 47))
-    expect(eng.cnt_50 == 1, f"cnt_50 not counting post-window: {eng.cnt_50}")
-    expect(not tr.close_calls, "rule 4 fired after ONE close (needs 2)")
+    expect(len(tr.close_calls) == 1, "rule 4 did not fire after window")
+    expect(saw("50MA"), "no rule-4 reason")
 
 
 def t_rearm_guard_resets():
@@ -1607,7 +1597,7 @@ def t_prefill_ruling_b():
     tr = FakeTrader()
     eng = mk_engine(trader=tr)
     lock_range(eng)
-    enter_position(eng, tr, fill=datetime(2025, 11, 21, 9, 40, 0))
+    enter_position(eng, tr, fill=datetime(2025, 11, 21, 9, 39, 0))
     eng.protection_until = bot.datetime.now() - timedelta(minutes=1)
     eng.on_bar(_below_bar(ts(39)), aware(9, 40))    # closes == fill → pre-fill
     expect(eng.cnt_rng == 0, f"pre-fill bar counted: {eng.cnt_rng}")
@@ -2546,8 +2536,8 @@ def p3_fetch_history():
     class _QC:
         def request_history_kline(self, *a, **k): return bot.RET_OK, RAW.copy()
     df = bot.fetch_history(_QC(), "US.TEST", "2025-11-21", "2025-11-21")
-    expect(str(df["time_key"].iloc[0])[:16] == "2025-11-21 09:30",
-           f"close→open relabel ({df['time_key'].iloc[0]})")
+    expect(str(df["time_key"].iloc[0])[:16] == "2025-11-21 09:31",
+           f"raw close-stamp kept ({df['time_key'].iloc[0]})")
     RAW2 = RAW.copy(); RAW2["time_key"] = pd.to_datetime(RAW2["time_key"]) - pd.Timedelta(minutes=1)
     class _QC2:
         def request_history_kline(self, *a, **k): return bot.RET_OK, RAW2.copy()
@@ -2813,8 +2803,8 @@ def p3_touch_guards():
 def p3_protection_str():
     eng = mk_engine();
     enter_position(eng, eng.trader)
-    expect(eng.protection_until_str() == "10:10:00",
-           f"opened_at+30min ({eng.protection_until_str()})")
+    expect(eng.protection_until_str() == "10:40:00",
+           f"opened_at+60min ({eng.protection_until_str()})")
     eng.position = None
     expect(eng.protection_until_str() == "?", "no position → ?")
 
@@ -2995,8 +2985,8 @@ def p3_fetch_history_typeerror_fallback():
             return bot.RET_OK, df
     out = bot.fetch_history(_QC(), "US.TEST", DAY, DAY)
     expect(len(out) == n, "TypeError fallback served bars")
-    expect((out["time_key"].iloc[0].hour, out["time_key"].iloc[0].minute) == (9, 30),
-           "close-stamp relabel → open-stamp")
+    expect((out["time_key"].iloc[0].hour, out["time_key"].iloc[0].minute) == (9, 31),
+           "raw close-stamps kept (no relabel)")
 
 
 def p3_wait_filled_malformed():

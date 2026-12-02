@@ -139,23 +139,24 @@ def fetch_history(qc, code, start, end, ktype=KLType.K_1M) -> pd.DataFrame:
         return pd.DataFrame(columns=COLS)
     df = data.copy()
     df["time_key"] = pd.to_datetime(df["time_key"])
-    # Futu stamps 1-min bars with their CLOSE time (session = 09:31..16:00).
-    # Relabel to OPEN time (09:30..15:59), guarded so a future OpenD change
-    # back to open-stamps cannot cause a double shift.
-    first = df["time_key"].iloc[0]
-    if (first.hour, first.minute) == (9, 31):
-        df["time_key"] = df["time_key"] - pd.Timedelta(minutes=1)
+    # Futu stamps 1-min bars with their CLOSE time (09:31..16:00) — kept
+    # raw to match the app chart exactly (user spec: om=5 → stamps 09:31..09:35).
     for c in ("open", "high", "low", "close", "volume"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
     # the live (forming) minute row shares its raw stamp with the just-closed
     # bar — OpenD emits the forming row FIRST, so keep="last" evicts it and
     # keeps the completed bar (zero delay; ORCL/SOFI evidence 2026-11-30)
     dup = df["time_key"].duplicated(keep=False)
-    for tk in df.loc[dup, "time_key"].drop_duplicates():
+    _warned = getattr(fetch_history, "_dup_warned", None)
+    if _warned is None:
+        _warned = fetch_history._dup_warned = set()
+    if len(df.loc[dup]) and code not in _warned:
+        _warned.add(code)
+        tk = df.loc[dup, "time_key"].iloc[0]
         pair = df[df["time_key"] == tk]
         logging.getLogger(code).warning(
             "duplicate stamp %s — kept close=%s dropped close=%s "
-            "(forming-first assumption; verify vs chart)",
+            "(forming-first assumption; first occurrence per symbol)",
             tk, pair["close"].iloc[-1], pair["close"].iloc[0])
     return (df.drop_duplicates("time_key", keep="last")[COLS].dropna()
             .sort_values("time_key").reset_index(drop=True))
@@ -848,8 +849,8 @@ class SymbolEngine:
 
         open_dt = now_et.replace(hour=9, minute=30, second=0, microsecond=0).replace(tzinfo=None)
         close_dt = now_et.replace(hour=16, minute=0, second=0, microsecond=0).replace(tzinfo=None)
-        self.range_end = open_dt + timedelta(minutes=self.cfg.opening_minutes)
-        sess = ind[(ind["time_key"] >= open_dt) & (ind["time_key"] < close_dt)].reset_index(drop=True)
+        self.range_end = open_dt + timedelta(minutes=self.cfg.opening_minutes + 1)
+        sess = ind[(ind["time_key"] >= open_dt) & (ind["time_key"] <= close_dt)].reset_index(drop=True)
         if not len(sess):
             return
         self.last_close = round(float(sess["close"].iloc[-1]), 3)
@@ -870,7 +871,7 @@ class SymbolEngine:
                 return
 
         cutoff = now_et.replace(second=0, microsecond=0).replace(tzinfo=None)
-        fresh = sess[(sess["time_key"] < cutoff) & (sess["time_key"] > self.last_bar)]
+        fresh = sess[(sess["time_key"] <= cutoff) & (sess["time_key"] > self.last_bar)]
         for bar in fresh.itertuples(index=False):
             self.last_bar = bar.time_key
             try:
@@ -927,12 +928,12 @@ class SymbolEngine:
                           H + self.cfg.trigger_frac * R, L - self.cfg.trigger_frac * R,
                           "; GUI pin overrides" if self.cfg.strike_target is not None else "")
 
-        # over-extension (0.5R band, stock 1-min candles, HIGH/LOW basis, strict):
+        # over-extension (0.5R band, stock 1-min candles, CLOSE basis, strict):
         # ANY candle beyond the band abandons the symbol for the day
-        if h > H + self.cfg.abort_frac * R:
-            return self.disable(f"over-extended: high {h} > H+0.5R")
-        if l < L - self.cfg.abort_frac * R:
-            return self.disable(f"over-extended: low {l} < L-0.5R")
+        if c > H + self.cfg.abort_frac * R:
+            return self.disable(f"over-extended: close {c} > H+0.5R")
+        if c < L - self.cfg.abort_frac * R:
+            return self.disable(f"over-extended: close {c} < L-0.5R")
 
         # A) breakout rule: confirmation (an EARLIER candle) + trigger candle.
         #    Sticky: intervening candles do NOT reset the setup. The trigger
@@ -940,11 +941,11 @@ class SymbolEngine:
         if is_live and self.cfg.buy_rule_breakout and \
                 self.confirm_dir and t > self.confirm_time:
             if self.confirm_dir == LONG:
-                if c > o and h >= H + self.cfg.trigger_frac * R and c >= (h + l) / 2:
+                if c > o and c >= H + self.cfg.trigger_frac * R and c >= (h + l) / 2:
                     if not self.cfg.buy_rule_ma or self._trend_ok(bar, LONG):
                         return self._enter(LONG, bar)
             else:
-                if c < o and l <= L - self.cfg.trigger_frac * R and c <= (h + l) / 2:
+                if c < o and c <= L - self.cfg.trigger_frac * R and c <= (h + l) / 2:
                     if not self.cfg.buy_rule_ma or self._trend_ok(bar, SHORT):
                         return self._enter(SHORT, bar)
 
@@ -959,13 +960,22 @@ class SymbolEngine:
         self._update_confirmation(bar)
 
     def _update_confirmation(self, bar):
-        """Sticky confirmation, close-basis. The 0.5R abandonment now lives
-        in on_bar (high/low basis, every candle)."""
-        c, H, L = bar.close, self.H, self.L
-        if c >= H:
+        """User-spec confirmation (2026-11-30): a POSITIVE close above H arms
+        LONG, a NEGATIVE close below L arms SHORT, and a close back inside
+        voids the armed direction — the first candle must be found again."""
+        c, o, H, L = bar.close, bar.open, self.H, self.L
+        if c >= H and c > o:
             self.confirm_dir, self.confirm_time = LONG, bar.time_key
-        elif c <= L:
+        elif c <= L and c < o:
             self.confirm_dir, self.confirm_time = SHORT, bar.time_key
+        elif self.confirm_dir == LONG and c < H:
+            self.confirm_dir, self.confirm_time = None, None
+            self.log.info("confirm voided — close back below H (%.3f); "
+                          "re-arm needs a new positive close above H", c)
+        elif self.confirm_dir == SHORT and c > L:
+            self.confirm_dir, self.confirm_time = None, None
+            self.log.info("confirm voided — close back above L (%.3f); "
+                          "re-arm needs a new negative close below L", c)
 
     def _trend_ok(self, bar, direction, quiet=False):
         pairs = [("9EMA", bar.ema9), ("21EMA", bar.ema21), ("200EMA", bar.ema200),
@@ -1041,15 +1051,15 @@ class SymbolEngine:
         self.cnt_9 = self.cnt_rng = self.cnt_50 = 0
         self._rule_prev = None
         # protection window: fill → fill+30 min — 止蝕 rules dormant (see _loss_allows)
-        self.protection_until = datetime.now() + timedelta(minutes=30)
+        self.protection_until = datetime.now() + timedelta(minutes=60)
         self._gate_logged = set()
         self._protection_expired = False
         self._prefill_skipped = False
         try:
-            end_et = (self.position["opened_at"] + timedelta(minutes=30)).strftime("%H:%M:%S")
+            end_et = (self.position["opened_at"] + timedelta(minutes=60)).strftime("%H:%M:%S")
         except Exception:
             end_et = self.protection_until.strftime("%H:%M:%S")
-        self.log.info("protection window until %s ET — 止蝕 rules (50MA×2 / "
+        self.log.info("protection window until %s ET — 止蝕 rules (50MA / "
                       "100MA) dormant; Range×2 exempt — loss-side from minute 0; 止賺 rules profit-only; "
                       "manual/12:00 always OK", end_et)
 
@@ -1115,10 +1125,10 @@ class SymbolEngine:
         try:
             fill_at = pos["opened_at"].replace(tzinfo=None)
             try:
-                bar_close = bar.time_key + timedelta(minutes=1)
-            except TypeError:
+                bar_close = pd.Timestamp(bar.time_key)
+            except Exception:
                 bar_close = datetime.strptime(str(bar.time_key)[:19],
-                                              "%Y-%m-%d %H:%M:%S") + timedelta(minutes=1)
+                                              "%Y-%m-%d %H:%M:%S")
             prefill = bar_close <= fill_at
         except Exception:
             prefill = False
@@ -1181,12 +1191,11 @@ class SymbolEngine:
             if self._rule("ema21") and bear and c < bar.ema21:
                 if self._gate_allows("ema21", "bearish close below 21EMA"):
                     return self._close("bearish close below 21EMA")
-            # rule 4 — 止蝕: counting frozen in-window (starts minute 31); fires loss-side
-            if self._rule("ma50") and bear and c < bar.ma50 and self._sl_counting_open():
-                self.cnt_50 += 1
-            if self._rule("ma50") and self.cnt_50 >= 2:
-                if self._loss_allows("ma50", "2 bearish closes below 50MA"):
-                    return self._close("2 bearish closes below 50MA")
+            # rule 4 — 止蝕: ONE bearish close below 50MA (user spec 2026-11-30);
+            # dormant during the protection window, loss-side only
+            if self._rule("ma50") and bear and c < bar.ma50:
+                if self._loss_allows("ma50", "bearish close below 50MA"):
+                    return self._close("bearish close below 50MA")
             # rule 5 — 止蝕
             if self._rule("ma100") and bear and c < bar.ma100:
                 if self._loss_allows("ma100", "bearish close below 100MA"):
@@ -1198,6 +1207,10 @@ class SymbolEngine:
             # rule 2 — 止賺, cumulative
             if self._rule("ema9") and bear and c < bar.ema9:
                 self.cnt_9 += 1
+            elif self._rule("ema9") and c > o and c > bar.ema9 and self.cnt_9:
+                self.cnt_9 = 0
+                self.log.info("9EMA counter reset — bullish close above 9EMA (%.3f); "
+                              "next bearish close starts count 1", c)
             if self._rule("ema9") and self.cnt_9 >= 2:
                 if self._gate_allows("ema9", "2 bearish closes below 9EMA"):
                     return self._close("2 bearish closes below 9EMA")
@@ -1206,6 +1219,10 @@ class SymbolEngine:
             # EXEMPT from the window (final ruling): counts + fires loss-side from minute 0; never takes profit.
             if self._rule("range") and bear and c < self.L:
                 self.cnt_rng += 1
+            elif self._rule("range") and c > o and c > self.L and self.cnt_rng:
+                self.cnt_rng = 0
+                self.log.info("range counter reset — bullish close above opening low (%.3f); "
+                              "next bearish close starts count 1", c)
             if self._rule("range") and self.cnt_rng >= 2:
                 if self._loss_allows("range", "2 bearish closes below opening low", exempt_window=True):
                     return self._close("2 bearish closes below opening low")
@@ -1214,11 +1231,9 @@ class SymbolEngine:
             if self._rule("ema21") and bull and c > bar.ema21:
                 if self._gate_allows("ema21", "bullish close above 21EMA"):
                     return self._close("bullish close above 21EMA")
-            if self._rule("ma50") and bull and c > bar.ma50 and self._sl_counting_open():
-                self.cnt_50 += 1
-            if self._rule("ma50") and self.cnt_50 >= 2:
-                if self._loss_allows("ma50", "2 bullish closes above 50MA"):
-                    return self._close("2 bullish closes above 50MA")
+            if self._rule("ma50") and bull and c > bar.ma50:
+                if self._loss_allows("ma50", "bullish close above 50MA"):
+                    return self._close("bullish close above 50MA")
             if self._rule("ma100") and bull and c > bar.ma100:
                 if self._loss_allows("ma100", "bullish close above 100MA"):
                     return self._close("bullish close above 100MA")
@@ -1227,11 +1242,19 @@ class SymbolEngine:
                     return self._close("bullish close above 30MA")
             if self._rule("ema9") and bull and c > bar.ema9:
                 self.cnt_9 += 1
+            elif self._rule("ema9") and c < o and c < bar.ema9 and self.cnt_9:
+                self.cnt_9 = 0
+                self.log.info("9EMA counter reset — bearish close below 9EMA (%.3f); "
+                              "next bullish close starts count 1", c)
             if self._rule("ema9") and self.cnt_9 >= 2:
                 if self._gate_allows("ema9", "2 bullish closes above 9EMA"):
                     return self._close("2 bullish closes above 9EMA")
             if self._rule("range") and bull and c > self.H:
                 self.cnt_rng += 1
+            elif self._rule("range") and c < o and c < self.H and self.cnt_rng:
+                self.cnt_rng = 0
+                self.log.info("range counter reset — bearish close below opening high (%.3f); "
+                              "next bullish close starts count 1", c)
             if self._rule("range") and self.cnt_rng >= 2:
                 if self._loss_allows("range", "2 bullish closes above opening high", exempt_window=True):
                     return self._close("2 bullish closes above opening high")
@@ -1278,9 +1301,9 @@ class SymbolEngine:
             self._log_block_once(key, f"{reason} — HELD (no live option quote)")
             return False
         diff = px - entry
-        if diff > 0.005:  # half-tick tolerance (tick = 0.01)
+        if diff > 0.001:  # sub-tick tolerance (tick = 0.01)
             return True  # 止賺 — allowed
-        if diff >= -0.005:
+        if diff >= -0.001:
             why = f"break-even {px:.2f} == entry — hold & monitor"
         else:
             why = f"loss {px:.2f} < entry {entry:.2f}"
@@ -1313,9 +1336,9 @@ class SymbolEngine:
             self._log_block_once(key, f"{reason} — HELD (no live option quote)")
             return False
         diff = px - entry
-        if diff < -0.005:
+        if diff < -0.001:
             return True                      # 止蝕 — allowed
-        if diff >= 0.005:
+        if diff >= 0.001:
             why = f"profit {px:.2f} > entry {entry:.2f} — stop-loss does not take profit"
         else:
             why = f"break-even {px:.2f} == entry — hold & monitor"
@@ -1333,7 +1356,7 @@ class SymbolEngine:
 
     def protection_until_str(self):
         try:
-            return (self.position["opened_at"] + timedelta(minutes=30)).strftime("%H:%M:%S")
+            return (self.position["opened_at"] + timedelta(minutes=60)).strftime("%H:%M:%S")
         except Exception:
             return "?"
 
@@ -1538,7 +1561,11 @@ def main():
             if now >= eod_dt:
                 for eng in engines:
                     eng.eod_flat()
-            time.sleep(cfg.poll_sec)
+            # minute-aligned cadence: wake on the :01/:11/:21… grid so a bar
+            # closing at :00 is evaluated ~1s later, not drifted 10-60s
+            _sl = cfg.poll_sec
+            _sl = ((1 - int(time.time())) % _sl) or _sl
+            time.sleep(_sl)
     except KeyboardInterrupt:
         log.warning("interrupted by user")
     finally:
