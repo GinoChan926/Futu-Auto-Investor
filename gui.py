@@ -145,6 +145,7 @@ class BotGUI(tk.Tk):
         logging.basicConfig(level=logging.INFO,
                             format="%(asctime)s %(levelname)-7s %(name)-8s %(message)s",
                             datefmt="%H:%M:%S")
+        os.makedirs(_LOGS_DIR, exist_ok=True)
         _fh = logging.FileHandler(
             os.path.join(_LOGS_DIR, "bot_%s.log" % now_et().strftime("%Y-%m-%d")),
             encoding="utf-8")
