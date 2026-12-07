@@ -943,14 +943,24 @@ class SymbolEngine:
         #    candle must be a LATER candle than the confirmation candle.
         if is_live and self.cfg.buy_rule_breakout and \
                 self.confirm_dir and t > self.confirm_time:
+            trig = False
             if self.confirm_dir == LONG:
-                if c > o and c >= H + self.cfg.trigger_frac * R and c >= (h + l) / 2:
-                    if not self.cfg.buy_rule_ma or self._trend_ok(bar, LONG):
-                        return self._enter(LONG, bar)
+                trig = c > o and c >= H + self.cfg.trigger_frac * R and c >= (h + l) / 2
+                if trig and (not self.cfg.buy_rule_ma or self._trend_ok(bar, LONG)):
+                    return self._enter(LONG, bar)
             else:
-                if c < o and c <= L - self.cfg.trigger_frac * R and c <= (h + l) / 2:
-                    if not self.cfg.buy_rule_ma or self._trend_ok(bar, SHORT):
-                        return self._enter(SHORT, bar)
+                trig = c < o and c <= L - self.cfg.trigger_frac * R and c <= (h + l) / 2
+                if trig and (not self.cfg.buy_rule_ma or self._trend_ok(bar, SHORT)):
+                    return self._enter(SHORT, bar)
+            if not trig:
+                lvl = (self.H + self.cfg.trigger_frac * self.R) if self.confirm_dir == LONG \
+                    else (self.L - self.cfg.trigger_frac * self.R)
+                self.log.info("%s armed (confirm %s) — trigger not met: close %.3f vs "
+                              "level %.3f (H=%.3f L=%.3f R=%.3f mid=%.3f, %s candle)",
+                              "LONG" if self.confirm_dir == LONG else "SHORT",
+                              self.confirm_time.strftime("%H:%M"), c, lvl,
+                              self.H, self.L, self.R, (h + l) / 2,
+                              "bullish" if c > o else "bearish")
 
         # B) trend rule alone (only when the breakout rule is unticked)
         if is_live and not self.cfg.buy_rule_breakout and self.cfg.buy_rule_ma:
@@ -968,9 +978,17 @@ class SymbolEngine:
         voids the armed direction — the first candle must be found again."""
         c, o, H, L = bar.close, bar.open, self.H, self.L
         if c >= H and c > o:
+            _fresh = self.confirm_dir != LONG
             self.confirm_dir, self.confirm_time = LONG, bar.time_key
+            if _fresh:
+                self.log.info("LONG confirmed — bullish close %.3f >= H %.3f; "
+                              "waiting for a later trigger candle", c, H)
         elif c <= L and c < o:
+            _fresh = self.confirm_dir != SHORT
             self.confirm_dir, self.confirm_time = SHORT, bar.time_key
+            if _fresh:
+                self.log.info("SHORT confirmed — bearish close %.3f <= L %.3f; "
+                              "waiting for a later trigger candle", c, L)
         elif self.confirm_dir == LONG and c < H:
             self.confirm_dir, self.confirm_time = None, None
             self.log.info("confirm voided — close back below H (%.3f); "
