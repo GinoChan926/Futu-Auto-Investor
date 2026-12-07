@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import logging
 import queue
+import os
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -46,14 +48,14 @@ EXIT_ROWS = [
     ("tp",    "Take profit at chosen %"),
     ("ema9",  "2 consecutive closes vs 9EMA"),
     ("ema21", "1 close vs 21EMA"),
-    ("ma50",  "2 consecutive closes vs 50MA"),
+    ("ma50",  "1 close vs 50MA"),
     ("ma100", "1 close vs 100MA"),
     ("ma30",  "1 close vs 30MA"),
     ("range", "2 closes beyond opening range"),
     ("r04",   "Stock touches ±0.4R from entry"),
 ]
 EXIT_SHORT = {"tp": "TP %", "ema9": "9EMA ×2", "ema21": "21EMA ×1",
-              "ma50": "50MA ×2", "ma100": "100MA ×1", "ma30": "30MA ×1",
+              "ma50": "50MA ×1", "ma100": "100MA ×1", "ma30": "30MA ×1",
               "range": "Range ×2", "r04": "±0.4R touch"}
 BUY_ROWS = [
     ("breakout", "Breakout: close beyond range, then trigger candle H+0.1R"),
@@ -63,6 +65,34 @@ BUY_ROWS = [
 
 def now_et():
     return datetime.now(TZ_NY)
+
+
+_LOGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+
+
+def _file_log(msg):
+    """GUI-side actions (clicks, popups, worker status lines) -> today's file."""
+    try:
+        os.makedirs(_LOGS_DIR, exist_ok=True)
+        with open(os.path.join(_LOGS_DIR, "bot_%s.log" % now_et().strftime("%Y-%m-%d")),
+                  "a", encoding="utf-8") as f:
+            f.write("%s [GUI] %s\n" % (now_et().strftime("%H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
+def _prune_old_logs(keep_days=10):
+    """Storage ruling (user): keep only the last 10 days of bot_*.log."""
+    import glob, re
+    from datetime import timedelta
+    try:
+        cutoff = (now_et() - timedelta(days=keep_days)).strftime("%Y-%m-%d")
+        for p in glob.glob(os.path.join(_LOGS_DIR, "bot_????-??-??.log")):
+            m = re.search(r"bot_(\d{4}-\d{2}-\d{2})\.log$", p)
+            if m and m.group(1) < cutoff:
+                os.remove(p)
+    except Exception:
+        pass
 
 
 def _f(x, d=0.0):
@@ -115,6 +145,23 @@ class BotGUI(tk.Tk):
         logging.basicConfig(level=logging.INFO,
                             format="%(asctime)s %(levelname)-7s %(name)-8s %(message)s",
                             datefmt="%H:%M:%S")
+        _fh = logging.FileHandler(
+            os.path.join(_LOGS_DIR, "bot_%s.log" % now_et().strftime("%Y-%m-%d")),
+            encoding="utf-8")
+        _fh.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)-7s %(name)-8s %(message)s", datefmt="%H:%M:%S"))
+        logging.getLogger().addHandler(_fh)
+        _prune_old_logs(10)
+        sys.excepthook = lambda t, v, tb: logging.getLogger().critical(
+            "UNCAUGHT EXCEPTION", exc_info=(t, v, tb))
+
+        def _th_hook(a):
+            logging.getLogger().critical(
+                "THREAD CRASH (%s): %s" % (
+                    a.thread.name if getattr(a, "thread", None) else "?",
+                    a.exc_value),
+                exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
+        threading.excepthook = _th_hook
         c0 = bot.Config()
         self.qc = OpenQuoteContext(c0.host, c0.port)
 
@@ -361,6 +408,10 @@ class BotGUI(tk.Tk):
                        command=self.save_rows).pack(side="left", padx=4)
             ttk.Button(btnrow, text="📂 LOAD ROWS",
                        command=self.load_rows).pack(side="left")
+            ttk.Button(btnrow, text="📜 10-DAY LOG",
+                       command=self._open_history).pack(side="left", padx=(4, 0))
+            ttk.Button(btnrow, text="📁 LOG FOLDER",
+                       command=self._open_log_folder).pack(side="left", padx=(4, 0))
     # ------------------------------------------------------------ parsers
     def _tp(self):
         if self.tp_mode.get() == "custom":
@@ -379,6 +430,7 @@ class BotGUI(tk.Tk):
     def _log(self, m):
         self.log.insert("end", f"[{now_et():%H:%M:%S}] {m}\n")
         self.log.see("end")
+        _file_log(m)
 
     def _tick_clock(self):
         self.clock_label.configure(text=now_et().strftime("%Y-%m-%d %H:%M:%S ET"))
@@ -1213,6 +1265,7 @@ class BotGUI(tk.Tk):
             return
         self.engine_running = True
         self._trading = True
+        self._snapshot_rows_dated()
         self._session_live = True
         self.start_btn.configure(state="disabled")
         self._log(f"Starting {len(self.cart)} engine(s) — each with its own strategy.")
@@ -1337,6 +1390,7 @@ class BotGUI(tk.Tk):
                 _sl = ((1 - int(time.time())) % _sl) or _sl
                 time.sleep(_sl)
         except Exception as e:
+            logging.getLogger().critical("ENGINE CRASHED", exc_info=True)
             self.status_q.put(("log", f"ENGINE CRASHED: {e}"))
         finally:
             self._trading = False
@@ -1358,13 +1412,18 @@ class BotGUI(tk.Tk):
             elif cmd[0] == "LIMIT":
                 eng, px = cmd[1], cmd[2]
                 if eng.position is not None:
-                    if eng.position.get("tp_order_id"):
-                        eng.trader.cancel(eng.position.pop("tp_order_id"))
-                    oid = eng.trader.place(eng.position["option_code"], bot.TrdSide.SELL,
-                                           int(eng.position["qty"]), px, remark="ob-manual")
-                    eng.position["tp_order_id"] = oid
-                    eng.position["tp_price"] = px
-                    self.status_q.put(("log", f"{eng.symbol}: manual limit sell {px:.2f} (id {oid})."))
+                    try:
+                        if eng.position.get("tp_order_id"):
+                            eng.trader.cancel(eng.position.pop("tp_order_id"))
+                        oid = eng.trader.place(eng.position["option_code"], bot.TrdSide.SELL,
+                                               int(eng.position["qty"]), px, remark="ob-manual")
+                        eng.position["tp_order_id"] = oid
+                        eng.position["tp_price"] = px
+                        self.status_q.put(("log", f"{eng.symbol}: manual limit sell {px:.2f} (id {oid})."))
+                    except Exception as e:
+                        self.status_q.put(("log", f"{eng.symbol}: LIMIT sell FAILED: {e}"))
+                else:
+                    self.status_q.put(("log", f"{eng.symbol}: no open position — LIMIT ignored."))
             elif cmd[0] == "EDIT":
                 eng, ch = cmd[1], cmd[2]
                 msgs = []
@@ -1510,6 +1569,8 @@ class BotGUI(tk.Tk):
         ttk.Label(lr, text="Limit sell selected @ $").pack(side="left")
         ttk.Entry(lr, textvariable=self.manual_limit_var, width=8).pack(side="left", padx=4)
         ttk.Button(lr, text="PLACE / REPLACE", command=self.limit_sel).pack(side="left")
+        ttk.Button(lr, text="📜 10-DAY LOG", command=self._open_history).pack(
+            side="left", padx=(10, 0))
         ttk.Button(right, text="＋ ADD SYMBOL (mid-session)", command=self._open_add_dialog).grid(
             row=2, column=0, sticky="ew", ipady=4, pady=(6, 8))
 
@@ -1640,6 +1701,113 @@ class BotGUI(tk.Tk):
             messagebox.showerror("Invalid", "Enter a valid price, e.g. 4.35")
             return
         self.cmd_q.put(("LIMIT", eng, px))
+        self._log("LIMIT sell %s @ %.2f queued — engine places it on its next sweep"
+                  % (eng.symbol, px))
+
+    def _snapshot_rows_dated(self):
+        """Request A: on START snapshot rows to trade_rows_YYYY-MM-DD.json and
+        prune dated snapshots older than 10 days. trade_rows.json untouched."""
+        import json, os, glob, re
+        from datetime import timedelta
+        base = os.path.dirname(os.path.abspath(__file__))
+        data = {"saved_at": now_et().strftime("%Y-%m-%d %H:%M:%S"),
+                "rows": [{"symbol": r.symbol, "expiry": r.expiry,
+                          "strike": r.strike, "budget": r.budget, "om": r.om,
+                          "tp": r.tp, "buy": dict(r.buy), "exits": dict(r.exits),
+                          "side": r.side} for r in self.cart]}
+        path = os.path.join(base, "trade_rows_%s.json"
+                            % now_et().strftime("%Y-%m-%d"))
+        try:
+            with open(path, "w") as f:
+                json.dump(data, f, indent=1)
+            self._log("day snapshot → %s (%d rows)"
+                      % (os.path.basename(path), len(self.cart)))
+        except Exception as e:
+            self._log("day snapshot failed: %s" % e)
+        cutoff = (now_et() - timedelta(days=10)).strftime("%Y-%m-%d")
+        for p in glob.glob(os.path.join(base, "trade_rows_????-??-??.json")):
+            m = re.search(r"trade_rows_(\d{4}-\d{2}-\d{2})\.json$", p)
+            if m and m.group(1) < cutoff:
+                try:
+                    os.remove(p)
+                    self._log("pruned old snapshot %s" % os.path.basename(p))
+                except Exception:
+                    pass
+        try:
+            self._rows_sig = self._cart_sig()
+        except Exception:
+            pass  # fingerprint is bookkeeping - must never block START
+
+    def _open_log_folder(self):
+        """Open the logs folder (Explorer/Finder) — one click for the user to
+        find bot_YYYY-MM-DD.log and send it over."""
+        import subprocess
+        os.makedirs(_LOGS_DIR, exist_ok=True)
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(_LOGS_DIR)  # Windows Explorer
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", _LOGS_DIR])
+            else:
+                subprocess.Popen(["xdg-open", _LOGS_DIR])
+        except Exception as e:
+            messagebox.showerror("Log folder", str(e))
+
+    def _cart_sig(self):
+        """Fingerprint of the trade list — any change (add / remove / UPDATE
+        SELECTED ROW / un-pin / LOAD / mid-session ADD) alters it, and the
+        GUI tick auto-saves a fresh dated snapshot (user request)."""
+        rows = getattr(self, "cart", []) or []
+        if not rows:
+            return ""
+        return repr([(r.symbol, r.expiry, r.strike, r.budget, r.om, r.tp,
+                      sorted(r.buy.items()), sorted(r.exits.items()), r.side)
+                     for r in rows])
+
+    def _open_history(self):
+        """Request B: last-10-days closed trades from trade_history.jsonl
+        (engine appends one line per close) + dated snapshot list."""
+        import json, os
+        from datetime import timedelta
+        base = os.path.dirname(os.path.abspath(__file__))
+        top = tk.Toplevel(self)
+        top.title("Trade history — last 10 days")
+        top.geometry("980x430")
+        cols = ("date", "time_et", "symbol", "option", "qty", "entry",
+                "exit", "pnl_pct", "reason", "mode")
+        widths = (80, 70, 70, 170, 50, 60, 60, 70, 240, 55)
+        tree = ttk.Treeview(top, columns=cols, show="headings")
+        for c, w in zip(cols, widths):
+            tree.heading(c, text=c)
+            tree.column(c, width=w, anchor="w")
+        tree.pack(fill="both", expand=True)
+        cutoff = (now_et() - timedelta(days=10)).strftime("%Y-%m-%d")
+        path = os.path.join(base, "trade_history.jsonl")
+        n = 0
+        if os.path.exists(path):
+            with open(path) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except Exception:
+                        continue
+                    if r.get("mode") == "dry":
+                        continue  # harness test junk - never show
+                    if str(r.get("date") or "") < cutoff:
+                        continue
+                    tree.insert("", "end", values=(
+                        r.get("date"), r.get("time_et"), r.get("symbol"),
+                        r.get("option"), r.get("qty"), r.get("entry"),
+                        r.get("exit"), r.get("pnl_pct"), r.get("reason"),
+                        r.get("mode")))
+                    n += 1
+        snaps = sorted(x for x in os.listdir(base)
+                       if x.startswith("trade_rows_") and x.endswith(".json"))
+        ttk.Label(top, text="%d closed trade(s) in the last 10 days · row snapshots: %s"
+                  % (n, ", ".join(snaps[-10:]) or "none")).pack(fill="x")
 
     def _apply_edit(self):
         eng = self._sel_engine()
@@ -1779,6 +1947,13 @@ class BotGUI(tk.Tk):
                     except Exception as e:
                         self._log(f"monitor update error: {e}")
         except queue.Empty:
+            pass
+        try:
+            sig = self._cart_sig()
+            if sig != getattr(self, "_rows_sig", ""):
+                self._rows_sig = sig
+                self._snapshot_rows_dated()
+        except Exception:
             pass
         self.after(500, self._poll_queue)
 

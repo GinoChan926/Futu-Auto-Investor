@@ -18,7 +18,7 @@ Data design:
     percentage at launch with --tp (0.18 / 0.28 / ... / 0.98); changing it
     mid-trade arrives with the GUI phase.
   * EXITS (any one): TP limit · 2 bearish closes < 9EMA · 1 < 21EMA ·
-    2 < 50MA · 1 < 100MA · 2 closes beyond the opening range · stock
+    1 < 50MA · 1 < 100MA · 2 closes beyond the opening range · stock
     TOUCHING ±0.4R from its price at the option buy (touch-based, polled)
     · hard flat ALL at 12:00 ET at market.
   * Entries only 09:30–10:30 ET; exits + EOD flat always manage open positions.
@@ -86,7 +86,7 @@ class Config:
     # --- strategy ---
     opening_minutes: int = 5                   # 5 / 7 / 10
     trigger_frac: float = 0.10                 # trigger at H + 0.1R
-    strike_target_frac: float = 1.1            # strike target = range edge ± this × R
+    strike_target_frac: float = 0.1            # strike target = range edge ± this × R (0.1 = trigger threshold, near-ATM)
     abort_frac: float = 0.50                   # abandon if beyond H + 0.5R
     tp_pct: float = 0.18                       # TP on fill price; --tp overrides (0.18/0.28/.../0.98)
     underlying_exit_r: float = 0.4             # exit when stock TOUCHES ±0.4R vs price at option buy (0 = off)
@@ -589,13 +589,14 @@ class Trader:
             return q, (self.cfg.dry_run_fill_price if q else None)
         try:
             ret, df = self.tc.position_list_query(trd_env=self.cfg.trd_env, **self._akk())
-            if ret == RET_OK and len(df):
+            if ret == RET_OK and df is not None:
                 row = df[df["code"] == code]
                 if len(row):
                     r = row.iloc[0]
                     qty = float(r.get("qty", 0) or 0)
                     avg = float(r.get("avg_price", 0) or 0) or float(r.get("cost_price", 0) or 0)
                     return qty, (avg or None)
+                return 0.0, None   # account reachable, row absent = definitively flat
         except Exception as e:
             self.log.warning("position query failed: %s", e)
         return None, None
@@ -817,6 +818,8 @@ class SymbolEngine:
         if self.state == "DONE" and self.position is None:
             return
         self._ensure_warmup(now_et)
+        if self.position is not None:
+            self._check_external_close()
         if self.position is not None:
             tp_oid = self.position.get("tp_order_id")
             if tp_oid and not self._rule("tp"):
@@ -1115,6 +1118,12 @@ class SymbolEngine:
         pos = self.position
         held = self.trader.position_qty(pos["option_code"])
         if held is not None and held <= 0:
+            try:
+                _age = (datetime.now(TZ_NY) - pos.get("opened_at")).total_seconds()
+            except TypeError:
+                _age = 99999  # naive opened_at (harness fixtures) - gate off
+            if _age < 60:
+                return  # fresh fill - account may lag; poll-top check re-decides next poll
             self.log.info("position already closed (take-profit hit?)")
             self._log_tp_fill_close()
             return self._after_close("take-profit hit while monitoring")
@@ -1161,7 +1170,7 @@ class SymbolEngine:
                 self.log.info("protection window expired — 止蝕 rules now armed "
                               "(loss-side only)")
 
-        # Re-arm guard (edge fix): count-rules (9EMA x2 / 50MA x2 / Range x2)
+        # Re-arm guard (edge fix): count-rules (9EMA x2 / 50MA x1 / Range x2)
         # only trust closes gathered while the rule stays ticked. Any tick
         # change clears that rule's counter, so un-tick + re-tick
         # mid-position starts from zero — no stale-count immediate fire.
@@ -1184,7 +1193,7 @@ class SymbolEngine:
         # Exit domains (client sheet): 止賺 = profit-only at ALL times
         # (2: 9EMA×2, 3: 21EMA, 4a: 30MA, 6: 0.4R — _gate_allows);
         # 止蝕 = dormant during the 30-min window, loss-only after
-        # (4: 50MA×2, 5: 100MA, 7: Range×2 — _loss_allows);
+        # (4: 50MA×1, 5: 100MA, 7: Range×2 — _loss_allows);
         # 8 manual/12:00 bypass both.
         if d == LONG:
             bear = c < o
@@ -1311,7 +1320,7 @@ class SymbolEngine:
         return False
 
     def _loss_allows(self, key, reason, exempt_window=False):
-        """止蝕 rules (4: 50MA×2, 5: 100MA, 7: Range×2). Dormant entirely
+        """止蝕 rules (4: 50MA×1, 5: 100MA, 7: Range×2). Dormant entirely
         during the 30-min protection window (fill → fill+30 min): they may
         not execute AND their counters stay frozen — counting starts at minute 31.
         After the window they may only realize a LOSS: exit price < entry →
@@ -1346,7 +1355,7 @@ class SymbolEngine:
         return False
 
     def _sl_counting_open(self):
-        """止蝕 counter (50MA×2 only; Range×2 is window-exempt, counts from minute 0) accumulates only AFTER the 30-min
+        """止蝕 counter (50MA×1 only; Range×2 is window-exempt, counts from minute 0) accumulates only AFTER the 30-min
         protection window — closes inside the window are ignored, so the
         count starts fresh at minute 31 (client ruling). The 止賺 counter
         (9EMA×2) is unaffected: that rule may fire profit-side in-window."""
@@ -1378,12 +1387,95 @@ class SymbolEngine:
         else:
             self.log.info("TP order %s fill details unavailable — see order list", oid)
 
+    def _check_external_close(self):
+        """User ruling: a position closed OUTSIDE the bot (manual close in the
+        Futu app) must not be re-managed — cancel the resting TP, mark DONE,
+        never send another sell order. Partial manual close: resize + re-arm.
+        Runs at the top of poll(), BEFORE the TP re-arm block, so a manual
+        close can never trigger a fresh SELL."""
+        if getattr(self.cfg, "dry_run", False):
+            return  # dry mode: nothing rests in any account — nothing to detect
+        pos = self.position or {}
+        code = pos.get("option_code")
+        if not code:
+            return
+        try:
+            held = self.trader.position_qty(code)
+        except Exception as e:
+            self._log_block_once("extclose:err",
+                                 "external-close check failed: %s" % e)
+            return
+        if held is None or held < 0:
+            return
+        qty = int(pos.get("qty") or 0)
+        if held == 0:
+            try:
+                age = (datetime.now(TZ_NY) - pos.get("opened_at")).total_seconds()
+            except Exception:
+                age = 9999
+            if age < 60:
+                return  # fresh fill — account snapshot can lag; re-check next poll
+            tp_oid = pos.get("tp_order_id")
+            px, dq = self.trader.tp_fill_info(tp_oid) if tp_oid else (None, None)
+            if px and dq and dq > 0:
+                # the resting TP order itself filled — that IS the exit
+                self.log.info("%s flat — TP order filled on the account (%.2f x%s)",
+                              code, px, dq)
+                self._log_tp_fill_close()
+                return self._after_close("take-profit hit while monitoring")
+            self.log.info("%s flat with no TP fill — closed OUTSIDE the bot; "
+                          "cancelling TP and standing down", code)
+            if tp_oid:
+                try:
+                    self.trader.cancel(pos.pop("tp_order_id"))
+                except Exception as e:
+                    self.log.warning("TP cancel after external close failed: %s", e)
+            self._after_close("closed outside the bot (manual)")
+        elif 0 < held < qty:
+            self.log.info("account holds %d/%d of %s — partial manual close; "
+                          "TP cancelled and re-armed at the new size",
+                          held, qty, code)
+            pos["qty"] = held
+            if pos.get("tp_order_id"):
+                try:
+                    self.trader.cancel(pos.pop("tp_order_id"))
+                except Exception as e:
+                    self.log.warning("TP cancel after partial close failed: %s", e)
+
+    def _append_history(self, pos, entry, exit_px, reason):
+        """Request B: every close appends one line to trade_history.jsonl —
+        the GUI 10-day log reads this file."""
+        if getattr(self.cfg, "dry_run", False):
+            return  # dry/harness mode - never write into the history file
+        try:
+            import json as _json
+            import os as _os
+            _now = datetime.now(TZ_NY)
+            _path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
+                                  "trade_history.jsonl")
+            _rec = {"date": _now.strftime("%Y-%m-%d"),
+                    "time_et": _now.strftime("%H:%M:%S"),
+                    "symbol": self.code,
+                    "option": pos.get("option_code"),
+                    "qty": pos.get("qty"),
+                    "entry": entry or None,
+                    "exit": exit_px,
+                    "pnl_pct": (round((float(exit_px) / entry - 1) * 100, 2)
+                                if (entry and exit_px) else None),
+                    "reason": reason or "",
+                    "mode": "dry" if self.cfg.dry_run else "live"}
+            with open(_path, "a", encoding="utf-8") as _f:
+                _f.write(_json.dumps(_rec, ensure_ascii=False) + "\n")
+        except Exception as e:
+            self.log.warning("history append failed: %s", e)
+
     def _after_close(self, reason=""):
         _pos = self.position or {}
         _entry = float(_pos.get("entry_price") or 0)
         _px = _pos.get("exit_price")
         if _entry > 0 and _px:
             self.last_exit_pct = (float(_px) / _entry - 1) * 100
+        self._append_history(_pos, _entry, _px, reason)
         self.position = None  # stop touch/exit/TP monitors from re-firing
         self.state = "DONE"
         self.log.info("%s position closed (%s) — DONE, no more entries today",
@@ -1396,7 +1488,7 @@ class SymbolEngine:
                 self.trader.close_position(self.position, "EOD")
             except Exception as e:
                 self.log.error("EOD close failed: %s", e)
-            self._after_close()
+            self._after_close("EOD hard flat (%s)" % self.cfg.eod_flat_hhmm)
         self.state = "DONE"
 
     def disable(self, reason):

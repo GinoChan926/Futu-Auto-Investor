@@ -2392,7 +2392,7 @@ def p3_config_defaults():
     expect(c.trd_env == bot.TrdEnv.SIMULATE and c.dry_run is True, "env/dry defaults")
     expect(abs(c.tp_pct - 0.18) < 1e-9 and abs(c.trigger_frac - 0.10) < 1e-9, "tp/trigger")
     expect(c.entry_cutoff_hhmm == "10:30" and c.eod_flat_hhmm == "12:00", "cutoff/eod")
-    expect(abs(c.strike_target_frac - 1.1) < 1e-9, "1.1R target")
+    expect(abs(c.strike_target_frac - 0.1) < 1e-9, "0.1R target")
 
 
 def p3_yod():
@@ -4102,7 +4102,7 @@ def p3_config_defaults():
     expect(c.trd_env == bot.TrdEnv.SIMULATE and c.dry_run is True, "env/dry defaults")
     expect(abs(c.tp_pct - 0.18) < 1e-9 and abs(c.trigger_frac - 0.10) < 1e-9, "tp/trigger")
     expect(c.entry_cutoff_hhmm == "10:30" and c.eod_flat_hhmm == "12:00", "cutoff/eod")
-    expect(abs(c.strike_target_frac - 1.1) < 1e-9, "1.1R target")
+    expect(abs(c.strike_target_frac - 0.1) < 1e-9, "0.1R target")
 
 
 def p3_yod():
