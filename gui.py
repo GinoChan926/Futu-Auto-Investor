@@ -52,11 +52,11 @@ EXIT_ROWS = [
     ("ma100", "1 close vs 100MA"),
     ("ma30",  "1 close vs 30MA"),
     ("range", "2 closes beyond opening range"),
-    ("r04",   "Stock touches ±0.4R from entry"),
+    ("r04",   "1 close ±0.4R vs trigger close"),
 ]
 EXIT_SHORT = {"tp": "TP %", "ema9": "9EMA ×2", "ema21": "21EMA ×1",
               "ma50": "50MA ×1", "ma100": "100MA ×1", "ma30": "30MA ×1",
-              "range": "Range ×2", "r04": "±0.4R touch"}
+              "range": "Range ×2", "r04": "±0.4R vs trig close"}
 BUY_ROWS = [
     ("breakout", "Breakout: close beyond range, then trigger candle H+0.1R"),
     ("ma",       "Trend: close above/below all of 9EMA 21EMA 50MA 100MA 200EMA 250MA"),

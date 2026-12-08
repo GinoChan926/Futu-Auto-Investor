@@ -801,7 +801,7 @@ class SymbolEngine:
         self._range_bars = 0
         self.gui_rules = {}
         self.traded_today = False   # one trade per symbol per day
-        self.protection_until = None     # protection-window end (fill+30 min)
+        self.protection_until = None     # protection-window end (fill+60 min)
         self._gate_logged = set()        # rules already logged as HELD this window
         self._protection_expired = False
         self._prefill_skipped = False
@@ -881,12 +881,6 @@ class SymbolEngine:
                 self.on_bar(bar, now_et)
             except Exception:
                 self.log.exception("bar handling error at %s", bar.time_key)
-        # touch-based 0.4R exit — poll level, independent of candle closes
-        if self.position is not None:
-            try:
-                self._check_underlying_touch(sess)
-            except Exception:
-                self.log.exception("underlying-touch check error")
         # first hour only — after this, manage open positions only, never enter
         ch, cm = map(int, self.cfg.entry_cutoff_hhmm.split(":"))
         if self.state == "SCANNING" and \
@@ -1070,8 +1064,9 @@ class SymbolEngine:
             return self.disable("entry order not filled in time")
         self.position, self.state = pos, direction
         self.cnt_9 = self.cnt_rng = self.cnt_50 = 0
+        self.position["trig_close"] = float(bar.close)   # r6 close-basis reference
         self._rule_prev = None
-        # protection window: fill → fill+30 min — 止蝕 rules dormant (see _loss_allows)
+        # protection window: fill → fill+60 min — rules 2–6 profit-side only (see _window_allows)
         self.protection_until = datetime.now() + timedelta(minutes=60)
         self._gate_logged = set()
         self._protection_expired = False
@@ -1080,55 +1075,11 @@ class SymbolEngine:
             end_et = (self.position["opened_at"] + timedelta(minutes=60)).strftime("%H:%M:%S")
         except Exception:
             end_et = self.protection_until.strftime("%H:%M:%S")
-        self.log.info("protection window until %s ET — 止蝕 rules (50MA / "
-                      "100MA) dormant; Range×2 exempt — loss-side from minute 0; 止賺 rules profit-only; "
+        self.log.info("protection window until %s ET — first 60 min: rules "
+                      "1–6 profit-side only; Range×2 fires both ways from minute 0; "
                       "manual/12:00 always OK", end_et)
 
     # --------------------------------- exits ----------------------------------- #
-    def _check_underlying_touch(self, sess):
-        """0.4R rule (item 6, two-sided): exit when the STOCK TOUCHES ±0.4R from
-        its price at the option buy. Touch-based: (a) completed bars since the
-        fill (covers touches between polls) + (b) live quote (intrabar touch).
-        止賺 rule: profit-only at all times (see _gate_allows — no window component)."""
-        if self.state not in ("LONG", "SHORT") or self.position is None:
-            return
-        cfg, pos = self.cfg, self.position
-        if pos is None or cfg.underlying_exit_r <= 0 or not self._rule("r04"):
-            return
-        spot0, R = pos.get("entry_spot"), pos.get("R")
-        if not spot0 or not R:
-            return
-        thr = float(R) * cfg.underlying_exit_r
-        hit = None
-        try:
-            since = sess[sess["time_key"] >= pos["opened_at"].replace(tzinfo=None)]
-        except Exception:
-            since = sess.iloc[0:0]
-        if len(since):
-            if pos["direction"] == LONG:
-                hi = float(since["high"].max())
-                if hi >= spot0 + thr:
-                    hit = hi
-            else:
-                lo = float(since["low"].min())
-                if lo <= spot0 - thr:
-                    hit = lo
-        if hit is None:
-            try:
-                px = float(self.trader.snapshot(self.code)["last_price"])
-            except Exception:
-                px = None
-            if px:
-                if pos["direction"] == LONG and px >= spot0 + thr:
-                    hit = px
-                elif pos["direction"] == SHORT and px <= spot0 - thr:
-                    hit = px
-        if hit is None:
-            return
-        reason = "stock touched %.2f vs entry-spot %.2f +/-%.2f (0.4R)" % (hit, spot0, thr)
-        if self._gate_allows("r04", reason):  # item 6 — gated
-            self._close(reason)
-
     def _rule(self, key):
         return bool(self.gui_rules.get(key, True))
 
@@ -1167,15 +1118,14 @@ class SymbolEngine:
                               bar.time_key)
             return
         o, c, d = bar.open, bar.close, pos["direction"]
-        # ⑦ timely arming notice: the expiry latch used to wait for the first
-        # 止蝕 MA touch; now it fires on the first evaluated bar after the
-        # window ends. Shared flag with _loss_allows — no duplicate line,
+        # ⑦ timely arming notice: fires on the first evaluated bar after the
+        # window ends. Shared flag with _window_allows — no duplicate line,
         # rule behaviour unchanged.
         pu = getattr(self, "protection_until", None)
         if pu is not None and not getattr(self, "_protection_expired", False):
             expired = None
             try:
-                expired = not (datetime.now() < pu)          # same form as _loss_allows
+                expired = not (datetime.now() < pu)          # same form as _window_allows
             except TypeError:
                 try:
                     expired = datetime.now(TZ_NY) >= pu      # aware fallback
@@ -1185,8 +1135,8 @@ class SymbolEngine:
                 expired = None
             if expired:
                 self._protection_expired = True
-                self.log.info("protection window expired — 止蝕 rules now armed "
-                              "(loss-side only)")
+                self.log.info("protection window expired — all rules now fire "
+                              "both ways (profit or loss)")
 
         # Re-arm guard (edge fix): count-rules (9EMA x2 / 50MA x1 / Range x2)
         # only trust closes gathered while the rule stays ticked. Any tick
@@ -1208,30 +1158,30 @@ class SymbolEngine:
                     self.log.info(f"{k} rule re-armed — counter reset, needs 2 fresh closes")
             self._rule_prev = cur
 
-        # Exit domains (client sheet): 止賺 = profit-only at ALL times
-        # (2: 9EMA×2, 3: 21EMA, 4a: 30MA, 6: 0.4R — _gate_allows);
-        # 止蝕 = dormant during the 30-min window, loss-only after
-        # (4: 50MA×1, 5: 100MA, 7: Range×2 — _loss_allows);
-        # 8 manual/12:00 bypass both.
+        # Exit domains (user ruling 2025-12-08): rules 2–6 ride the unified
+        # window gate (_window_allows) — profit-only in-window, fires both
+        # ways after; rule 7 Range×2 is ungated — fires both ways from
+        # minute 0; rule 6 (0.4R) judges the STOCK close vs the trigger
+        # close; rule 8 manual/12:00 bypasses everything.
         if d == LONG:
             bear = c < o
             if self._rule("ema21") and bear and c < bar.ema21:
-                if self._gate_allows("ema21", "bearish close below 21EMA"):
+                if self._window_allows("ema21", "bearish close below 21EMA"):
                     return self._close("bearish close below 21EMA")
-            # rule 4 — 止蝕: ONE bearish close below 50MA (user spec 2026-11-30);
-            # dormant during the protection window, loss-side only
+            # rule 4 — ONE bearish close below 50MA (user spec 2026-11-30);
+            # profit-only in-window, fires both ways after
             if self._rule("ma50") and bear and c < bar.ma50:
-                if self._loss_allows("ma50", "bearish close below 50MA"):
+                if self._window_allows("ma50", "bearish close below 50MA"):
                     return self._close("bearish close below 50MA")
-            # rule 5 — 止蝕
+            # rule 5
             if self._rule("ma100") and bear and c < bar.ma100:
-                if self._loss_allows("ma100", "bearish close below 100MA"):
+                if self._window_allows("ma100", "bearish close below 100MA"):
                     return self._close("bearish close below 100MA")
-            # rule 4a — 止賺
+            # rule 4a
             if self._rule("ma30") and bear and c < bar.ma30:
-                if self._gate_allows("ma30", "bearish close below 30MA"):
+                if self._window_allows("ma30", "bearish close below 30MA"):
                     return self._close("bearish close below 30MA")
-            # rule 2 — 止賺, cumulative
+            # rule 2 — cumulative
             if self._rule("ema9") and bear and c < bar.ema9:
                 self.cnt_9 += 1
             elif self._rule("ema9") and c > o and c > bar.ema9 and self.cnt_9:
@@ -1239,11 +1189,11 @@ class SymbolEngine:
                 self.log.info("9EMA counter reset — bullish close above 9EMA (%.3f); "
                               "next bearish close starts count 1", c)
             if self._rule("ema9") and self.cnt_9 >= 2:
-                if self._gate_allows("ema9", "2 bearish closes below 9EMA"):
+                if self._window_allows("ema9", "2 bearish closes below 9EMA"):
                     return self._close("2 bearish closes below 9EMA")
-            # item 7 — 止蝕, CUMULATIVE vs the FIXED 5/7/10-min opening range
+            # item 7 — CUMULATIVE vs the FIXED 5/7/10-min opening range
             # (09:30–09:35/37/40, locked at open, never rolling). Counts
-            # EXEMPT from the window (final ruling): counts + fires loss-side from minute 0; never takes profit.
+            # EXEMPT from the window (final ruling): counts + fires both ways from minute 0.
             if self._rule("range") and bear and c < self.L:
                 self.cnt_rng += 1
             elif self._rule("range") and c > o and c > self.L and self.cnt_rng:
@@ -1251,21 +1201,43 @@ class SymbolEngine:
                 self.log.info("range counter reset — bullish close above opening low (%.3f); "
                               "next bearish close starts count 1", c)
             if self._rule("range") and self.cnt_rng >= 2:
-                if self._loss_allows("range", "2 bearish closes below opening low", exempt_window=True):
-                    return self._close("2 bearish closes below opening low")
+                return self._close("2 bearish closes below opening low")
+            # rule 6 — 0.4R close-basis (user ruling 2025-12-08): the STOCK
+            # CLOSE vs the trigger-candle close (± R×0.4), completed candles
+            # only. Favorable side rides the unified window gate; the adverse
+            # side is frozen in-window and fires once the window ends.
+            if self._rule("r04") and self.cfg.underlying_exit_r > 0:
+                ref = pos.get("trig_close") or pos.get("entry_spot")
+                r_val = pos.get("R")
+                if ref and r_val:
+                    thr = float(r_val) * self.cfg.underlying_exit_r
+                    if c >= float(ref) + thr:      # favorable — CALL winning
+                        reason = ("stock closed %.2f vs trig-close %.2f +%.2f (0.4R)"
+                                  % (c, float(ref), thr))
+                        if self._window_allows("r04", reason):
+                            return self._close(reason)
+                    elif c <= float(ref) - thr:    # adverse — CALL losing
+                        reason = ("stock closed %.2f vs trig-close %.2f -%.2f (0.4R)"
+                                  % (c, float(ref), thr))
+                        pu = getattr(self, "protection_until", None)
+                        if pu is None or getattr(self, "_protection_expired", False):
+                            return self._close(reason)
+                        self._log_block_once(
+                            "r04:adv",
+                            f"{reason} — HELD (0.4R adverse frozen in-window)")
         else:
             bull = c > o
             if self._rule("ema21") and bull and c > bar.ema21:
-                if self._gate_allows("ema21", "bullish close above 21EMA"):
+                if self._window_allows("ema21", "bullish close above 21EMA"):
                     return self._close("bullish close above 21EMA")
             if self._rule("ma50") and bull and c > bar.ma50:
-                if self._loss_allows("ma50", "bullish close above 50MA"):
+                if self._window_allows("ma50", "bullish close above 50MA"):
                     return self._close("bullish close above 50MA")
             if self._rule("ma100") and bull and c > bar.ma100:
-                if self._loss_allows("ma100", "bullish close above 100MA"):
+                if self._window_allows("ma100", "bullish close above 100MA"):
                     return self._close("bullish close above 100MA")
             if self._rule("ma30") and bull and c > bar.ma30:
-                if self._gate_allows("ma30", "bullish close above 30MA"):
+                if self._window_allows("ma30", "bullish close above 30MA"):
                     return self._close("bullish close above 30MA")
             if self._rule("ema9") and bull and c > bar.ema9:
                 self.cnt_9 += 1
@@ -1274,7 +1246,7 @@ class SymbolEngine:
                 self.log.info("9EMA counter reset — bearish close below 9EMA (%.3f); "
                               "next bullish close starts count 1", c)
             if self._rule("ema9") and self.cnt_9 >= 2:
-                if self._gate_allows("ema9", "2 bullish closes above 9EMA"):
+                if self._window_allows("ema9", "2 bullish closes above 9EMA"):
                     return self._close("2 bullish closes above 9EMA")
             if self._rule("range") and bull and c > self.H:
                 self.cnt_rng += 1
@@ -1283,8 +1255,29 @@ class SymbolEngine:
                 self.log.info("range counter reset — bearish close below opening high (%.3f); "
                               "next bullish close starts count 1", c)
             if self._rule("range") and self.cnt_rng >= 2:
-                if self._loss_allows("range", "2 bullish closes above opening high", exempt_window=True):
-                    return self._close("2 bullish closes above opening high")
+                return self._close("2 bullish closes above opening high")
+            # rule 6 — 0.4R close-basis mirror (PUT): favorable = close below
+            # the trigger-close level; adverse = close above it, frozen
+            # in-window and fired once the window ends.
+            if self._rule("r04") and self.cfg.underlying_exit_r > 0:
+                ref = pos.get("trig_close") or pos.get("entry_spot")
+                r_val = pos.get("R")
+                if ref and r_val:
+                    thr = float(r_val) * self.cfg.underlying_exit_r
+                    if c <= float(ref) - thr:      # favorable — PUT winning
+                        reason = ("stock closed %.2f vs trig-close %.2f -%.2f (0.4R)"
+                                  % (c, float(ref), thr))
+                        if self._window_allows("r04", reason):
+                            return self._close(reason)
+                    elif c >= float(ref) + thr:    # adverse — PUT losing
+                        reason = ("stock closed %.2f vs trig-close %.2f +%.2f (0.4R)"
+                                  % (c, float(ref), thr))
+                        pu = getattr(self, "protection_until", None)
+                        if pu is None or getattr(self, "_protection_expired", False):
+                            return self._close(reason)
+                        self._log_block_once(
+                            "r04:adv",
+                            f"{reason} — HELD (0.4R adverse frozen in-window)")
 
     def _close(self, reason):
         self.log.info("*** EXIT: %s ***", reason)
@@ -1294,7 +1287,7 @@ class SymbolEngine:
             self.log.error("closing failed (%s) — CHECK THE ACCOUNT MANUALLY", e)
         self._after_close(reason)
 
-    # ── protection window (first 30 min after fill) ──────────────────────
+    # ── protection window (first 60 min after fill) ──────────────────────
     def _current_exit_price(self):
         """Best realizable price now: bid, falling back to last trade."""
         try:
@@ -1313,73 +1306,45 @@ class SymbolEngine:
             self._gate_logged.add(key)
             self.log.info(msg)
 
-    def _gate_allows(self, key, reason):
-        """止賺 rules (2: 9EMA×2, 3: 21EMA, 4a: 30MA, 6: 0.4R touch — TP
-        rule 1 is structural profit-only). At ALL times (no window component
-        any more) they may only realize a PROFIT: exit price > entry → fire;
-        break-even → hold & monitor; loss → held (logged once per rule);
-        no live quote → held (logged). Counters keep counting while held."""
+    def _window_allows(self, key, reason):
+        """Unified window gate (user ruling 2025-12-08; rules 2–6). During the
+        protection window (fill → fill+60 min) a rule may only realize a
+        PROFIT: exit price > entry → fire; break-even → hold & monitor;
+        loss → held (logged once per rule); no live quote → held (logged).
+        After the window the gate is open: the rule fires both ways (profit
+        or loss). Counters keep counting while held."""
+        pu = self.protection_until
+        if pu is None:
+            return True                     # harness idiom / no window
+        in_win = True
+        try:
+            in_win = datetime.now() < pu
+        except TypeError:
+            try:
+                in_win = not (datetime.now(TZ_NY) >= pu)   # aware fallback
+            except Exception:
+                in_win = True
+        except Exception:
+            in_win = True
+        if not in_win:
+            return True                     # after-window — fires both ways
         pos = self.position or {}
         entry = float(pos.get("entry_price") or 0)
         if entry <= 0:
-            return True  # nothing to measure against
+            return True                     # nothing to measure against
         px = self._current_exit_price()
         if px is None:
             self._log_block_once(key, f"{reason} — HELD (no live option quote)")
             return False
         diff = px - entry
         if diff > 0.001:  # sub-tick tolerance (tick = 0.01)
-            return True  # 止賺 — allowed
+            return True                     # 止賺 — allowed
         if diff >= -0.001:
             why = f"break-even {px:.2f} == entry — hold & monitor"
         else:
             why = f"loss {px:.2f} < entry {entry:.2f}"
         self._log_block_once(key, f"{reason} — HELD ({why})")
         return False
-
-    def _loss_allows(self, key, reason, exempt_window=False):
-        """止蝕 rules (4: 50MA×1, 5: 100MA, 7: Range×2). Dormant entirely
-        during the 30-min protection window (fill → fill+30 min): they may
-        not execute AND their counters stay frozen — counting starts at minute 31.
-        After the window they may only realize a LOSS: exit price < entry →
-        fire; break-even → hold & monitor; profit → held (logged once per
-        rule — a stop-loss never takes profit); no live quote → held."""
-        if not exempt_window and self.protection_until is not None:
-            if datetime.now() < self.protection_until:
-                self._log_block_once(key + ":win",
-                                     f"{reason} — 止蝕 dormant (protection "
-                                     f"window until {self.protection_until_str()} ET)")
-                return False
-            if not self._protection_expired:
-                self._protection_expired = True
-                self.log.info("protection window expired — 止蝕 rules now "
-                              "armed (loss-side only)")
-        pos = self.position or {}
-        entry = float(pos.get("entry_price") or 0)
-        if entry <= 0:
-            return True                      # nothing to measure against
-        px = self._current_exit_price()
-        if px is None:
-            self._log_block_once(key, f"{reason} — HELD (no live option quote)")
-            return False
-        diff = px - entry
-        if diff < -0.001:
-            return True                      # 止蝕 — allowed
-        if diff >= 0.001:
-            why = f"profit {px:.2f} > entry {entry:.2f} — stop-loss does not take profit"
-        else:
-            why = f"break-even {px:.2f} == entry — hold & monitor"
-        self._log_block_once(key, f"{reason} — HELD ({why})")
-        return False
-
-    def _sl_counting_open(self):
-        """止蝕 counter (50MA×1 only; Range×2 is window-exempt, counts from minute 0) accumulates only AFTER the 30-min
-        protection window — closes inside the window are ignored, so the
-        count starts fresh at minute 31 (client ruling). The 止賺 counter
-        (9EMA×2) is unaffected: that rule may fire profit-side in-window."""
-        if self.protection_until is None:
-            return True
-        return datetime.now() >= self.protection_until
 
     def protection_until_str(self):
         try:

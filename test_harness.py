@@ -820,30 +820,30 @@ def t_touch_short_bars():
     enter_position(eng, tr, direction="SHORT")
     eng.position.update(entry_price=1.00, entry_spot=100.0, R=1.2,
                         opened_at=datetime(2025, 11, 21, 9, 40))
-    sess = pd.DataFrame([
-        dict(time_key=datetime(2025, 11, 21, 9, 41), open=99.9, high=100.1,
-             low=99.40, close=99.6, volume=1000)])
-    eng._check_underlying_touch(sess)
-    expect(eng.position is None and eng.state == "DONE", "SHORT bar touch closed")
+    b = ns(ts(45), 99.9, 100.1, 99.40, 99.5, ema9=100.0, ema21=98.0,
+           ma30=98.0, ma50=97.0, ma100=96.0)   # close 99.5 ≤ 100.0−0.48 → r6 fires
+    eng.on_bar(b, aware(9, 46))
+    expect(eng.position is None and eng.state == "DONE",
+           "SHORT close-basis 0.4R closed")
     expect(saw("(0.4R)"), "EXIT reason")
-    expect(saw("stock touched 99.40"), "hit uses min low since fill")
+    expect(saw("stock closed"), "close-basis reason")
 
 
 def t_touch_short_quote():
     clear_logs()
     tr = FakeTrader()
-    tr.snap = {"bid_price": 2.00, "last_price": 99.50}   # gate bid / stock last
+    tr.snap = {"bid_price": 0.90, "last_price": 0.90}   # option losing — HELD
     eng = mk_engine(trader=tr)
     lock_range(eng)
     enter_position(eng, tr, direction="SHORT")
     eng.position.update(entry_price=1.00, entry_spot=100.0, R=1.2,
                         opened_at=datetime(2025, 11, 21, 9, 40))
-    sess = pd.DataFrame([
-        dict(time_key=datetime(2025, 11, 21, 9, 41), open=99.9, high=100.0,
-             low=99.9, close=99.95, volume=800)])   # low above thr -> no bar hit
-    eng._check_underlying_touch(sess)
-    expect(eng.position is None, "SHORT live-quote fallback fired")
-    expect(saw("stock touched 99.50"), "hit from snapshot last_price")
+    eng.protection_until = bot.datetime.now() + timedelta(minutes=30)   # in-window
+    b = ns(ts(45), 99.9, 100.7, 99.8, 100.6, ema9=101.0, ema21=102.0,
+           ma30=102.0, ma50=103.0, ma100=104.0)   # close 100.6 ≥ 100.0+0.48 → adverse
+    eng.on_bar(b, aware(9, 46))
+    expect(eng.position is not None, "SHORT adverse in-window — HELD")
+    expect(saw("HELD"), "held log for frozen adverse 0.4R")
 
 
 def t_crossed_dead_book():
@@ -1348,8 +1348,9 @@ def t_rearm_ma50_range_resets():
     enter_position(eng, tr)
     eng.protection_until = bot.datetime.now() - timedelta(seconds=1)
     eng.gui_rules["ma50"] = False   # rule 4 is single-close now — keep off; re-arm test = range only
-    b2 = ns(ts(48), 101.0, 101.1, 97.4, 97.5, ema21=98.0, ema9=98.5,
-            ma30=98.0, ma50=100.0, ma100=96.0)
+    eng.position.update(entry_spot=98.0)   # keep 0.4R close-basis quiet (thr 0.8 → adverse ≤ 97.2)
+    b2 = ns(ts(48), 101.0, 101.1, 97.4, 97.5, ema21=96.0, ema9=98.5,
+            ma30=96.0, ma50=100.0, ma100=96.0)
     eng.on_bar(b2, aware(9, 48))
     expect(eng.cnt_rng == 1, f"cnt_rng setup failed: {eng.cnt_rng}")
     eng.gui_rules["range"] = False
@@ -1365,7 +1366,7 @@ def t_short_rule4_two_closes():
     lock_range(eng)
     enter_position(eng, tr, direction="SHORT")
     eng.protection_until = bot.datetime.now() - timedelta(seconds=1)
-    b = ns(ts(45), 99.0, 100.6, 98.9, 100.5, ema21=90.0, ema9=90.0,
+    b = ns(ts(45), 99.0, 100.6, 98.9, 100.5, ema21=101.0, ema9=90.0,
            ma30=90.0, ma50=100.0, ma100=102.0)
     eng.on_bar(b, aware(9, 46))
     expect(len(tr.close_calls) == 1, "SHORT rule 4 did not fire on first close")
@@ -1379,7 +1380,7 @@ def t_short_rule5_fire():
     lock_range(eng)
     enter_position(eng, tr, direction="SHORT")
     eng.protection_until = bot.datetime.now() - timedelta(seconds=1)
-    b = ns(ts(45), 99.0, 100.6, 98.9, 100.5, ema21=90.0, ema9=90.0,
+    b = ns(ts(45), 99.0, 100.6, 98.9, 100.5, ema21=101.0, ema9=90.0,
            ma30=90.0, ma50=101.0, ma100=100.0)
     eng.on_bar(b, aware(9, 46))
     expect(len(tr.close_calls) == 1, "SHORT rule 5 did not fire")
@@ -1423,7 +1424,7 @@ def t_short_range2_fire():
     lock_range(eng)
     enter_position(eng, tr, direction="SHORT")
     eng.protection_until = bot.datetime.now() - timedelta(seconds=1)
-    b = ns(ts(45), 99.0, 100.6, 98.9, 100.5, ema21=90.0, ema9=99.0,
+    b = ns(ts(45), 99.0, 100.6, 98.9, 100.5, ema21=101.0, ema9=101.0,
            ma30=102.0, ma50=101.0, ma100=106.0)
     eng.on_bar(b, aware(9, 46))
     expect(not tr.close_calls, "SHORT rule 7 fired after one close")
@@ -1438,44 +1439,29 @@ def t_gate_held_branches():
     eng = mk_engine(trader=tr)
     lock_range(eng)
     enter_position(eng, tr)
-    eng.protection_until = None
+    eng.protection_until = bot.datetime.now() + timedelta(minutes=30)   # in-window
     tr.snap = {"bid_price": 1.10, "last_price": 1.10}
-    expect(eng._gate_allows("ema21", "x"), "profit must be allowed")
+    expect(eng._window_allows("ema21", "x"), "in-window profit must be allowed")
     tr.snap = {"bid_price": 1.00, "last_price": 1.00}
-    expect(not eng._gate_allows("ema21", "be"), "break-even must hold")
+    expect(not eng._window_allows("ema21", "be"), "break-even must hold")
     expect(saw("break-even"), "no break-even log")
     tr.snap = {"bid_price": 0.90, "last_price": 0.90}
-    expect(not eng._gate_allows("ma30", "ls"), "loss must hold")
+    expect(not eng._window_allows("ma30", "ls"), "loss must hold")
     expect(saw("loss 0.90"), "no loss-held log")
     def _dead(c):
         raise RuntimeError("dead")
     tr.snapshot = _dead
-    expect(not eng._gate_allows("ma100", "nq"), "no-quote must hold")
+    expect(not eng._window_allows("ma100", "nq"), "no-quote must hold")
     expect(saw("no live option quote"), "no no-quote log")
     eng.position = dict(eng.position, entry_price=0)
-    expect(eng._gate_allows("ema21", "z"), "entry<=0 must allow")
-
-
-def t_loss_held_branches():
-    clear_logs()
-    tr = FakeTrader()
-    eng = mk_engine(trader=tr)
-    lock_range(eng)
-    enter_position(eng, tr)
+    expect(eng._window_allows("ema21", "z"), "entry<=0 must allow")
+    # after-window: gate open — fires both ways (profit or loss)
     eng.protection_until = None
-    tr.snap = {"bid_price": 2.00, "last_price": 2.00}
-    expect(not eng._loss_allows("ma100", "pb"), "stop-loss must not take profit")
-    expect(saw("stop-loss does not take profit"), "no profit-block log")
-    tr.snap = {"bid_price": 1.00, "last_price": 1.00}
-    expect(not eng._loss_allows("ma50", "be"), "loss break-even must hold")
-    expect(saw("break-even"), "no be log")
-    def _dead(c):
-        raise RuntimeError("dead")
-    tr.snapshot = _dead
-    expect(not eng._loss_allows("ma30", "nq"), "no-quote must hold")  # _T22c: ma100 已喺 profit-block 用過 — _log_block_once suppress 同 key
-    expect(saw("no live option quote"), "no nq log")
-    eng.position = dict(eng.position, entry_price=0)
-    expect(eng._loss_allows("ma100", "z"), "entry<=0 must allow")
+    tr.snap = {"bid_price": 0.90, "last_price": 0.90}
+    del tr.snapshot                 # restore FakeTrader.snapshot → returns self.snap
+    expect(eng._window_allows("ma50", "al"), "after-window loss must fire")
+    tr.snap = {"bid_price": 1.10, "last_price": 1.10}
+    expect(eng._window_allows("ma50", "ap"), "after-window profit must fire")
 
 
 def t_rule7_window_exempt():
@@ -1615,7 +1601,7 @@ def t_protection_latch():
     eng.protection_until = bot.datetime.now() - timedelta(seconds=5)
     eng.on_bar(ns(ts(44), 99.9, 100.0, 99.5, 99.8), aware(9, 45))
     expect(getattr(eng, "_protection_expired", False), "latch ⑦ did not set")
-    expect(saw("止蝕 rules now armed"), "no arming log")
+    expect(saw("protection window expired"), "no arming log")
 
 
 def t_tp_hit_shortcut():
@@ -2119,8 +2105,7 @@ def logic():
     run("SHORT rule 4a — close below 30MA", t_short_rule4a_fire)
     run("SHORT rule 2 counters — 2 closes above 9EMA", t_short_rule2_counters)
     run("SHORT rule 7 — 2 closes above opening high", t_short_range2_fire)
-    run("止賺 gate HELD — break-even/loss/no-quote/entry<=0", t_gate_held_branches)
-    run("止蝕 HELD — profit-block/break-even/no-quote/entry<=0", t_loss_held_branches)
+    run("window gate — in-window HELD branches + after-window both ways", t_gate_held_branches)
     run("止賺 rules 2/3 fire DURING window", t_profit_rules_fire_in_window)
     run("止蝕 rule 5 frozen in-window → fires after latch", t_loss_rules_frozen_then_armed)
     run("rule 4 counts start only post-window, needs ×2", t_rule4_counts_start_post_window)
@@ -2711,92 +2696,98 @@ def p3_main_loop():
 
 def p3_touch_exit_bar():
     eng = mk_engine(); enter_position(eng, eng.trader)
+    lock_range(eng)
     eng.state = "LONG"; eng.gui_rules = exits_all_on()
     eng.position.update(entry_price=1.00, entry_spot=100.0, R=1.2,
                         opened_at=datetime(2025, 11, 21, 9, 40))
     eng.trader.snap = pd.Series(dict(bid_price=1.10, ask_price=1.20, last_price=1.15))
-    sess = pd.DataFrame([
-        dict(time_key=datetime(2025, 11, 21, 9, 41), open=100.1, high=100.60,
-             low=100.0, close=100.5, volume=1000),
-        dict(time_key=datetime(2025, 11, 21, 9, 42), open=100.5, high=100.70,
-             low=100.2, close=100.6, volume=1000)])
-    eng._check_underlying_touch(sess)
-    expect(eng.position is None and eng.state == "DONE", "bar touch 0.4R → closed")
+    b = ns(ts(41), 100.1, 100.60, 100.0, 100.5, ema9=101.0, ema21=101.0,
+           ma30=101.0, ma50=101.0, ma100=101.0)   # close 100.5 ≥ 100.0+0.48 → r6 fires
+    eng.on_bar(b, aware(9, 46))
+    expect(eng.position is None and eng.state == "DONE",
+           "bar close-basis 0.4R → closed")
     expect(saw("*** EXIT") and saw("(0.4R)"), "EXIT reason logged")
-    expect(saw("stock touched 100.70"), "hit uses max high since fill")
+    expect(saw("stock closed"), "close-basis reason")
 
 
 def p3_touch_exit_quote_fallback():
     eng = mk_engine(); enter_position(eng, eng.trader)
+    lock_range(eng)
     eng.state = "LONG"; eng.gui_rules = exits_all_on()
     eng.position.update(entry_price=1.00, entry_spot=100.0, R=1.2,
                         opened_at=datetime(2025, 11, 21, 9, 40))
-    # one Series serves both reads: stock fallback reads last_price, gate reads bid
-    eng.trader.snap = pd.Series(dict(bid_price=1.10, ask_price=1.20, last_price=100.55))
-    sess = pd.DataFrame([dict(time_key=datetime(2025, 11, 21, 9, 41), open=100.0,
-                              high=100.2, low=99.9, close=100.1, volume=800)])
-    eng._check_underlying_touch(sess)
-    expect(eng.position is None, "bars below thr → live-quote fallback fires")
-    expect(saw("stock touched 100.55"), "hit from snapshot last_price")
+    eng.protection_until = bot.datetime.now() + timedelta(minutes=30)   # in-window
+    eng.trader.snap = pd.Series(dict(bid_price=0.90, ask_price=1.00, last_price=0.95))
+    b = ns(ts(41), 100.0, 100.2, 99.4, 99.5, ema9=100.0, ema21=98.0,
+           ma30=98.0, ma50=97.0, ma100=96.0)   # close 99.5 ≤ 100.0−0.48 → adverse
+    eng.on_bar(b, aware(9, 41))
+    expect(eng.position is not None, "adverse in-window — HELD, no live-quote fallback")
+    expect(saw("HELD"), "held log for frozen adverse 0.4R")
 
 
 def p3_touch_no_fire():
     eng = mk_engine(); enter_position(eng, eng.trader)
     clear_logs()
+    lock_range(eng)
     eng.state = "LONG"; eng.gui_rules = exits_all_on()
     eng.position.update(entry_price=1.00, entry_spot=100.0, R=1.2,
                         opened_at=datetime(2025, 11, 21, 9, 40))
     eng.trader.snap = pd.Series(dict(bid_price=1.10, ask_price=1.20, last_price=100.10))
-    sess = pd.DataFrame([dict(time_key=datetime(2025, 11, 21, 9, 41), open=100.0,
-                              high=100.2, low=99.9, close=100.1, volume=800)])
-    eng._check_underlying_touch(sess)
-    expect(eng.position is not None and not saw("*** EXIT"), "no touch → still holding")
+    b = ns(ts(41), 100.0, 100.2, 99.9, 100.1, ema9=101.0, ema21=101.0,
+           ma30=101.0, ma50=101.0, ma100=101.0)   # 99.52 < 100.1 < 100.48 → no r6
+    eng.on_bar(b, aware(9, 41))
+    expect(eng.position is not None and not saw("*** EXIT"), "no level cross → still holding")
 
 
 def p3_touch_short():
     eng = mk_engine(); enter_position(eng, eng.trader)
+    lock_range(eng)
     eng.state = "SHORT"; eng.gui_rules = exits_all_on()
     eng.position["direction"] = "SHORT"
     eng.position.update(entry_price=1.00, entry_spot=100.0, R=1.2,
                         opened_at=datetime(2025, 11, 21, 9, 40))
     eng.trader.snap = pd.Series(dict(bid_price=1.10, ask_price=1.20, last_price=1.15))
-    sess = pd.DataFrame([dict(time_key=datetime(2025, 11, 21, 9, 41), open=99.6,
-                              high=99.9, low=99.30, close=99.5, volume=800)])
-    eng._check_underlying_touch(sess)
-    expect(eng.position is None and saw("stock touched 99.30"), "SHORT low touch → closed")
+    b = ns(ts(41), 99.6, 99.9, 99.30, 99.5, ema9=100.0, ema21=98.0,
+           ma30=98.0, ma50=97.0, ma100=96.0)   # close 99.5 ≤ 99.52 → r6 fires
+    eng.on_bar(b, aware(9, 41))
+    expect(eng.position is None and saw("(0.4R)"), "SHORT close-basis 0.4R → closed")
 
 
 def p3_touch_gate_blocks_loss():
     eng = mk_engine(); enter_position(eng, eng.trader)
     clear_logs()
+    lock_range(eng)
     eng.state = "LONG"; eng.gui_rules = exits_all_on()
     eng.position.update(entry_price=1.00, entry_spot=100.0, R=1.2,
                         opened_at=datetime(2025, 11, 21, 9, 40))
+    eng.protection_until = bot.datetime.now() + timedelta(minutes=30)   # in-window
     eng.trader.snap = pd.Series(dict(bid_price=0.90, ask_price=1.00, last_price=0.95))
-    sess = pd.DataFrame([dict(time_key=datetime(2025, 11, 21, 9, 41), open=100.1,
-                              high=100.60, low=100.0, close=100.5, volume=800)])
-    eng._check_underlying_touch(sess)
+    b = ns(ts(41), 100.1, 100.2, 99.4, 99.5, ema9=100.0, ema21=98.0,
+           ma30=98.0, ma50=97.0, ma100=96.0)   # close 99.5 ≤ 99.52 → adverse, frozen
+    eng.on_bar(b, aware(9, 41))
     expect(eng.position is not None and not saw("*** EXIT"),
-           "0.4R is profit-only — blocked while option below entry")
+           "0.4R adverse in-window — HELD while option below entry")
+    expect(saw("HELD"), "held log for adverse 0.4R")
 
 
 def p3_touch_guards():
     eng = mk_engine(); enter_position(eng, eng.trader)
+    lock_range(eng)
     eng.state = "LONG"; eng.gui_rules = exits_all_on()
     eng.position.update(entry_price=1.00, entry_spot=100.0, R=1.2,
                         opened_at=datetime(2025, 11, 21, 9, 40))
     eng.trader.snap = pd.Series(dict(bid_price=1.10, ask_price=1.20, last_price=1.15))
-    sess = pd.DataFrame([dict(time_key=datetime(2025, 11, 21, 9, 41), open=100.1,
-                              high=100.60, low=100.0, close=100.5, volume=800)])
+    b = ns(ts(41), 100.1, 100.60, 100.0, 100.5, ema9=101.0, ema21=101.0,
+           ma30=101.0, ma50=101.0, ma100=101.0)   # close 100.5 ≥ 100.48 → r6 level
     eng.cfg.underlying_exit_r = 0
-    eng._check_underlying_touch(sess)
+    eng.on_bar(b, aware(9, 41))
     expect(eng.position is not None, "underlying_exit_r=0 → rule off")
     eng.cfg.underlying_exit_r = 0.4
     eng.gui_rules["r04"] = False
-    eng._check_underlying_touch(sess)
-    expect(eng.position is not None, "r04 unticked → no touch exit")
+    eng.on_bar(b, aware(9, 41))
+    expect(eng.position is not None, "r04 unticked → no 0.4R exit")
     eng.gui_rules["r04"] = True
-    eng._check_underlying_touch(sess)
+    eng.on_bar(b, aware(9, 41))
     expect(eng.position is None, "r04 re-ticked → fires")
 
 
