@@ -18,7 +18,7 @@ This file is the master spec. If code and this file disagree, stop and reconcile
 | 09:35 / 09:37 / 09:40 | Range locks (5 / 7 / 10-min setting, **fixed** — never rolling). H, L, R = H−L frozen. |
 | after confirm | Entry armed. Trigger must be strictly **after** the confirm bar (a later bar, not the confirm bar itself). |
 | 09:30–10:30 | Entry window. No new entries after 10:30; open positions keep being managed. |
-| 09:30 + 30 min | Protection window ends (banner prints the exact expiry) → 止蝕 rules 4 / 5 armed, loss-side only. |
+| 09:30 + 60 min | Protection window ends (banner prints the exact expiry) → rules 1–6 no longer profit-side-only: they fire both ways (profit or loss); Range×2 was already firing both ways from minute 0. |
 | 12:00 | Hard flat: every open position sold MARKET (rule 8). |
 | 16:00 | Session guard ends the day. |
 
@@ -32,13 +32,16 @@ choice and execution.
 
 - **Opening range** = first N closed 1-min bars from 09:30 (N = 5/7/10). Fixed window — applies to
   the breakout trigger **and** to rule 7 (range-edge stops).
-- **Confirm** is close-basis and sticky: last cross wins, `>=` / `<=` inclusive. An opposite break
-  flips the armed direction (two-bar structure; direction is never locked on the first break).
-- **Trigger** (strictly after confirm):
-  - LONG: bullish candle **and** `high >= H + 0.1R` **and** `close >= (high+low)/2`
-  - SHORT: bearish candle **and** `low <= L − 0.1R` **and** `close <= (high+low)/2`
-- **Over-extension kill**: any candle with `high > H + 0.5R` or `low < L − 0.5R` (strict
-  inequalities) → symbol dead for the rest of the day.
+- **Confirm** is close-basis and sticky: a bullish close `>= H` arms LONG, a bearish close `<= L`
+  arms SHORT, and a close back **inside** the range **voids** the armed direction (re-arm needs a
+  fresh confirming close; an opposite break arms the other side). The confirm bar can never be its
+  own trigger.
+- **Trigger** (strictly after confirm, close-basis):
+  - LONG: bullish candle (`close > open`) **and** `close >= H + 0.1R` **and** `close >= (high+low)/2`
+  - SHORT: bearish candle (`close < open`) **and** `close <= L − 0.1R` **and** `close <= (high+low)/2`
+  - `(high+low)/2` is the **trigger candle's own** midline; `H / L / R` are the fixed opening range.
+- **Over-extension kill**: any candle with `close > H + 0.5R` or `close < L − 0.5R` (strict,
+  close-basis) → symbol dead for the rest of the day.
 
 ## 3. Trend gate
 
@@ -50,10 +53,13 @@ MA-solo mode waits until the range is locked.
 
 ## 4. Contract selection & entry
 
-- **Strike**: auto target = `H + 1.1R` (LONG → call) / `L − 1.1R` (SHORT → put)
-  (`strike_target_frac = 1.1`), nearest listed strike. A GUI-pinned contract overrides.
+- **Strike**: auto target = `H + 0.1R` (LONG → call) / `L − 0.1R` (SHORT → put)
+  (`strike_target_frac = 0.1` — the trigger threshold, near-ATM), nearest listed strike.
+  A GUI-pinned contract or a manual `option_code` overrides.
   No ATM fallback; chain fetch failure = skip the signal.
-- **Entry order**: MARKET.
+- **Entry order**: LIMIT at `mid + 3%` capped at the ask, tick-rounded ($0.01 below $3,
+  $0.05 at/above); MARKET fallback when there are no quotes or the limit doesn't fill
+  within `max_order_wait_sec` (90 s).
 - **Sizing**: `max(1, floor(budget / (ask × 100)))`, budget default $500/symbol.
   Fixed-contracts mode uses `contracts` instead — the quote gate still applies.
 - **NEVER BLIND BUY**: no valid two-sided quote (bid/ask missing or ≤ 0) → **no order at all**;
@@ -67,33 +73,39 @@ MA-solo mode waits until the range is locked.
 3. Second failure, verified no order → stay SCANNING with a 90 s backoff (`_entry_backoff_until`).
 4. Probe itself fails (can't verify) → `EntryUnverifiable` → symbol disabled for the day (fail-safe).
 
-## 5. Exits — domain table (FROZEN)
+## 5. Exits — domain table (user ruling 2025-12-08)
 
-Client classification, final. 止賺 = take-profit (profit-only, at all times). 止蝕 = stop-loss
-(loss-only, dormant during the protection window unless noted). Rule 8 applies to both and is
-never gated.
+One unified window gate (`_window_allows`) for rules 2–6: during the protection window
+(fill → fill+60 min) a rule may only realize a **profit** (exit price > entry + 0.001);
+break-even / loss / no-quote → HELD (logged once per rule). After the window the gate is
+open — rules fire **both ways** (profit or loss). Rule 7 is fully ungated; rule 8 is never
+gated. Counters keep counting while a rule is HELD.
 
-| # | Rule | Domain | First 30 min |
+| # | Rule | In-window (first 60 min) | After the window |
 |---|---|---|---|
-| 1 | TP hit — resting SELL limit at `_tick_round(entry × (1 + tp%))` | 止賺 | always live |
-| 2 | 2 cumulative closes vs 9EMA | 止賺 | counts in-window; fires only in profit |
-| 3 | close vs 21EMA | 止賺 | fires only in profit |
-| 4 | 2 cumulative closes vs 50MA | 止蝕 | counter **frozen**; counting starts minute 31 |
-| 4a | close vs 30MA | 止賺 | fires only in profit |
-| 5 | close vs 100MA | 止蝕 | dormant |
-| 6 | 0.4R touch | 止賺 | fires only in profit |
-| 7 | 2 cumulative closes vs opening-range edge | 止蝕 | **window-exempt** — counts from minute 0, fires loss-side only, never takes profit |
-| 8 | Manual FLATTEN / LIMIT; 12:00 hard flat | both | never gated |
+| 1 | TP hit — resting SELL limit at `_tick_round(entry × (1 + tp%))` | always live | always live |
+| 2 | 2 cumulative closes vs 9EMA | fires only in profit | fires both ways |
+| 3 | 1 close vs 21EMA | fires only in profit | fires both ways |
+| 4 | 1 close vs 50MA | fires only in profit | fires both ways |
+| 4a | 1 close vs 30MA | fires only in profit | fires both ways |
+| 5 | 1 close vs 100MA | fires only in profit | fires both ways |
+| 6 | 0.4R close-basis: stock **close** vs trigger-candle close ± 0.4R (completed candles only) | favorable side profit-only; adverse side frozen | both sides fire |
+| 7 | 2 cumulative closes beyond the opening-range edge | **ungated** — counts + fires from minute 0, profit or loss | same |
+| 8 | Manual FLATTEN / LIMIT; 12:00 hard flat | never gated | never gated |
 
 Notes:
 
-- All counts are **cumulative** (no consecutive requirement). Re-arm guard: any tick back across
-  the 9EMA / 50MA / range edge resets that counter — needs 2 fresh closes.
-- Within 0.005 of the level counts as break-even → HELD, no fire.
-- 止賺 never fires at a loss; 止蝕 never fires at a profit. Rule 7 is the only 止蝕 rule allowed to
-  act inside the window, and only on the loss side.
-- Rule 1 is implemented by the resting TP limit. Rule 6 (0.4R touch) — implementation location in
-  `check_exit` to be confirmed before relying on it (see §12).
+- All counts are **cumulative** (no consecutive requirement), with counter **reset**: a favorable
+  close back across the 9EMA / range edge zeroes that count. Re-arm guard: any tick change of the
+  9EMA / 50MA / range rules resets that counter — needs 2 fresh closes.
+- Sub-tick tolerance: profit means exit price > entry + 0.001; break-even is ±0.001 → HELD.
+- Rule 6 is judged on the **stock's closing price vs the trigger candle's close** (`trig_close`,
+  falling back to the fill spot), never intrabar touches. Favorable = the direction the option is
+  winning (LONG: close ≥ ref + thr; PUT: close ≤ ref − thr); adverse is the losing direction.
+  Adverse fires after the window even when the option is losing — this is the IREN-class fix.
+- Rule 1 is implemented by the resting TP limit. "Entry spot" is still captured at fill for
+  logging only.
+- Pre-fill ruling B: bars closed before the entry fill never feed counters or MA/0.4R checks.
 
 ## 6. TP management
 
@@ -109,21 +121,25 @@ Notes:
 | `tp_pct` | per GUI row | take-profit fraction, e.g. 0.18 = +18% on premium |
 | `budget_per_symbol` | 500 | sizing budget per symbol |
 | `contracts` | — | fixed-contracts mode sizing |
-| `strike_target_frac` | 1.1 | strike target as R offset from the range edge |
+| `strike_target_frac` | 0.1 | strike target as R offset from the range edge (the trigger threshold, near-ATM) |
+| `underlying_exit_r` | 0.4 | rule 6 threshold as a fraction of R (0 = off) |
 | `max_premium` | 0.0 | optional "filled above $x → instant reverse" fuse; **0 = off — keep off** |
-| `max_order_wait_sec` | — | entry fill wait before cancel/probe |
+| `max_order_wait_sec` | 90 | entry fill wait before cancel/probe |
 
 (Remaining fields: see the `Config` block in `main.py` — values to be transcribed after review.)
 
 ## 8. GUI
 
 - One row per symbol; tp% and budget editable; APPLY pushes changes (TP re-arm included).
-- Exit checkboxes labelled per rule ("2 closes vs 9EMA (cumulative)", "2 catches 50MA
-  (cumulative)", …).
+- Exit checkboxes labelled per rule ("2 consecutive closes vs 9EMA", "1 close vs 21EMA", …;
+  rule 6 reads "1 close ±0.4R vs trigger close").
 - FLATTEN and manual LIMIT are never window-gated; LIMIT cancels the resting TP first, then works
   the order; fill detected via position → 0. Manual limit orders adopt the engine's TP slot so the
   poll keeps managing them.
-- **Rows do not persist across restarts** (known gap) — re-add manually after any restart.
+- Row persistence: **nothing auto-saves the cart** — SAVE ROWS writes `trade_rows.json`
+  (LOAD re-adds them; mid-session LOAD while trading is blocked), and every START snapshots
+  the rows to `trade_rows_YYYY-MM-DD.json` (last 10 kept). Closed-trade history lands in
+  `trade_history.jsonl` (last 10 days viewable in the GUI).
 
 ## 9. Runbook
 
@@ -140,7 +156,7 @@ entry cutoff shows 10:30 (a 12:00 there is wrong; 12:00 belongs to hard flat onl
 banner present, expected shape:
 
 ```
-protection window until HH:MM:SS ET — 止蝕 rules (50MA×2 / 100MA) dormant; Range×2 exempt — loss-side from minute 0; 止賺 rules profit-only; manual/12:00 always OK
+protection window until HH:MM:SS ET — first 60 min: rules 1–6 profit-side only; Range×2 fires both ways from minute 0; manual/12:00 always OK
 ```
 
 Post-session sweep:
@@ -153,7 +169,8 @@ grep -E "entry skipped|NEVER BLIND BUY|probing|adopt|retry once|unverifiable|re-
 
 - SIMULATE fills take 8–12 s and may fill mid-bar; one observed fill **below** bid
   (TSLA 1.67 vs 1.78) — Futu quirk, do not code around it.
-- This build has no `cancel_order` → `modify_order(ModifyOrderOp.CANCEL)` fallback.
+- `Trader.cancel` has a `modify_order(ModifyOrderOp.CANCEL)` fallback for builds without
+  `cancel_order` (warns on cancel failure, then tries the modify path).
 - ~10 option-data requests / 30 s — chain snapshots are cached.
 - An order rejected while the market is closed reports a misleading "price precision" error —
   check the clock first.
@@ -178,21 +195,39 @@ grep -E "entry skipped|NEVER BLIND BUY|probing|adopt|retry once|unverifiable|re-
 ## 12. Verification checklist
 
 ```bash
-uv run python -c "import ast; ast.parse(open('main.py').read()); print('ok')"
-uv run python -c "import ast; ast.parse(open('gui.py').read()); print('ok')"
-grep -c "NoQuoteSkip" main.py        # 3
-grep -c "exempt_window" main.py      # 4
-grep -c "_sl_counting_open" main.py  # 3
-grep -c "_loss_allows(" main.py      # 6
-grep -c "_gate_allows(" main.py      # 7
+uv run python -m py_compile main.py gui.py
+grep -c "NoQuoteSkip" main.py        # 5  (1 class + 3 raises + 1 except)
+grep -c "_window_allows" main.py     # 17 (1 def + 12 call sites + comments)
+grep -c "exempt_window" main.py      # 0  (removed 2025-12-08)
+grep -c "_gate_allows\\|_loss_allows\\|_sl_counting_open\\|_check_underlying_touch" main.py  # 0
 grep -n "cutoff" main.py             # entry cutoff 10:30
-grep -n "0\.4" main.py               # rule 6 (0.4R touch) wiring — locate & confirm
+grep -n "trig_close" main.py         # rule 6 (0.4R close-basis) wiring — locate & confirm
 ```
 
 Each of these defs must appear exactly once:
-`check_exit _gate_allows _loss_allows _sl_counting_open _log_block_once _current_exit_price place_entry _find_landed_order add_indicators _tick_round _trend_ok`
+`check_exit _window_allows _log_block_once _current_exit_price place_entry _find_landed_order add_indicators _tick_round _trend_ok`
+
+Test baselines (2025-12-08 overhaul):
+
+```bash
+uv run python test_harness.py --logic   # PASS 121 | FAIL 0
+uv run python test_harness.py --gui     # PASS 13 | FAIL 0
+```
 
 ## 13. Version note
 
 Nov 16 / Nov 18 paper P/L came from the **0.1R strike-pick era** (target at the range edge +
-0.1R). The current build targets **1.1R** — do not compare P/L across the two versions.
+0.1R). A later build targeted **1.1R**. The current build is back at **0.1R** (the trigger
+threshold, near-ATM) — do not compare P/L across the three versions.
+
+**2025-12-08 exit-rule overhaul** (unified window gate + close-basis rule 6):
+
+- Rules 2–6 now ride one `_window_allows` gate: profit-only in the 60-min protection window,
+  both ways after it. The old "a stop-loss never takes profit" split (`_gate_allows` /
+  `_loss_allows`) is gone.
+- Rule 6 re-based from **entry-spot touch** to **trigger-candle close ± 0.4R**, judged on
+  completed candles only — exit levels shift (e.g. AMD 12/07 replay: level 415.25 vs the old
+  418.05; the 09:40 exit no longer happens). Do not compare P/L across pre/post-Dec-08 runs.
+- Rule 7 (Range×2) is fully ungated — fires both ways from minute 0, including profit-taking.
+- IREN-class failure fixed: after the window, a bullish close above 30MA/50MA now cuts a losing
+  position instead of holding it.
