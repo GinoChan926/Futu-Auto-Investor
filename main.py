@@ -256,6 +256,10 @@ class NoQuoteSkip(Exception):
     """No valid two-sided quote at entry — NEVER BLIND BUY ruling: skip this
     signal bar and stay SCANNING. NOT a day-blocking failure."""
 
+class BudgetSkip(NoQuoteSkip):
+    """Budget cannot afford even one contract at the current ask — do not
+    buy (strict budget). Handled like NoQuoteSkip: skip this signal bar."""
+
 class EntryUnverifiable(Exception):
     """Order state could not be verified after a place error — fail-safe:
     caller must block the symbol for the day (a landed order may exist)."""
@@ -651,9 +655,15 @@ class Trader:
                               f"for {opt_code} after 2 re-checks — skipping this bar, "
                               f"staying SCANNING")
         if cfg.budget_per_symbol > 0:
-            n = max(1, int(cfg.budget_per_symbol // (ask * 100)))
+            # strict budget: never exceed it — if one contract costs more
+            # than the budget, do not buy at all (no minimum-1 override)
+            n = int(cfg.budget_per_symbol // (ask * 100))
             self.log.info("budget %.2f / (%.2f×100) → %d contract(s)",
                           cfg.budget_per_symbol, ask, n)
+            if n < 1:
+                raise BudgetSkip(f"budget ${cfg.budget_per_symbol:.2f} < one contract "
+                                 f"(ask {ask:.2f}×100 = ${ask * 100:.2f}) for {opt_code} "
+                                 f"— NOT buying")
         else:
             n = int(cfg.contracts)
 

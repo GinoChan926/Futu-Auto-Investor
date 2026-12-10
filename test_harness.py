@@ -560,13 +560,16 @@ def t_open_position_sizing_edges():
                     {"bid_price": 99.0, "ask_price": 101.0, "last_price": 100.0}])
     pos = bot.Trader.open_position(tr, "US.TEST", "LONG", 100.0, R=1.0)
     expect(pos["qty"] == 3, f"floor sizing expected 3, got {pos['qty']}")
-    # never below 1: 5/(0.10×100) → 0 → max(1, 0) = 1
+    # strict budget: 5/(0.10×100) → 0 → do NOT buy (BudgetSkip, no order)
     tr2 = real_trader(dry=True, budget_per_symbol=5.0)
     tr2.qc = FakeChainQC()
     _quote_seq(tr2, [{"bid_price": 0.09, "ask_price": 0.10, "last_price": 0.10},
                      {"bid_price": 99.0, "ask_price": 101.0, "last_price": 100.0}])
-    pos2 = bot.Trader.open_position(tr2, "US.TEST", "LONG", 100.0, R=1.0)
-    expect(pos2["qty"] == 1, f"min-1 sizing expected 1, got {pos2['qty']}")
+    try:
+        bot.Trader.open_position(tr2, "US.TEST", "LONG", 100.0, R=1.0)
+        expect(False, "budget < 1 contract must not buy")
+    except bot.BudgetSkip:
+        expect(True, "budget < 1 contract → BudgetSkip")
 
 
 def t_open_position_noquote():
@@ -2153,6 +2156,7 @@ def gui_tests():
             return _any
 
     G.OpenQuoteContext = FakeQCtx
+    G.BotGUI._ask_trade_mode = lambda self: "SIM"  # START mode prompt → paper in tests
     app = G.BotGUI()
     try:
         run_gui_tests(app)
@@ -3513,6 +3517,7 @@ def run_part3_gui():
     MB = _NS(showerror=lambda t, m: (print(f"[mb-err] {t}: {m}"), rec["err"].append(f"{t}: {m}"))[1],  # _T6-MB
              askyesno=lambda t, m: rec["ask"].append(f"{t}: {m}") or rec["ans"])
     with patch.object(G, "OpenQuoteContext", P3QC):
+        G.BotGUI._ask_trade_mode = lambda self: "SIM"  # START mode prompt → paper in tests
         app = G.BotGUI()
     orig = app._log
     _re_fb = __import__("re").compile(r"\d{1,2}:\d{2}:\d{2}\b")  # _T10a
@@ -3887,6 +3892,7 @@ def run_human():
     _bot.now_et = _fake_now_et
     G.now_et = _fake_now_et
     print(f"TIME OVERRIDE: bots see ET {_tg:%Y-%m-%d %H:%M} (real {_rn:%H:%M %Z}, offset {_OFF})")
+    G.BotGUI._ask_trade_mode = lambda self: "SIM"  # START mode prompt → paper in tests
     app = G.BotGUI()  # REAL constructor — 要開住 OpenD
     orig_log = app._log
     R = logging.getLogger("ROBOT")
@@ -4262,6 +4268,7 @@ def _dead_run_part3_gui_old():
     MB = _NS(showerror=lambda t, m: (print(f"[mb-err] {t}: {m}"), rec["err"].append(f"{t}: {m}"))[1],  # _T6-MB
              askyesno=lambda t, m: rec["ask"].append(f"{t}: {m}") or rec["ans"])
     with patch.object(G, "OpenQuoteContext", P3QC):
+        G.BotGUI._ask_trade_mode = lambda self: "SIM"  # START mode prompt → paper in tests
         app = G.BotGUI()
     orig = app._log
     _re_fb = __import__("re").compile(r"\d{1,2}:\d{2}:\d{2}\b")  # _T10a

@@ -1214,6 +1214,72 @@ class BotGUI(tk.Tk):
             self._log("ENV = REAL — next START places LIVE orders. "
                       "Triple-check rows, budgets and the OpenD account.")
 
+    def _ask_trade_mode(self):
+        """Modal chooser shown on START. Returns "REAL", "SIM" or None
+        (cancelled / window closed)."""
+        choice = {"v": None}
+        win = tk.Toplevel(self)
+        win.title("Choose trading mode")
+        win.transient(self)
+        win.resizable(False, False)
+        body = ttk.Frame(win, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="How do you want to trade this session?",
+                  font=("Helvetica", 13, "bold")).pack(anchor="w")
+        ttk.Label(body, text=f"{len(self.cart)} row(s) in the trade list.\n"
+                             "PAPER = simulated account, no real money.\n"
+                             "LIVE = real orders with REAL MONEY.",
+                  justify="left").pack(anchor="w", pady=(6, 12))
+        btns = ttk.Frame(body)
+        btns.pack(fill="x")
+
+        def _pick(v):
+            choice["v"] = v
+            win.destroy()
+
+        paper_btn = ttk.Button(btns, text="📄 PAPER TRADE", style="Env.Sim.TButton",
+                               command=lambda: _pick("SIM"))
+        paper_btn.pack(side="left", expand=True, fill="x", ipady=4, padx=(0, 4))
+        ttk.Button(btns, text="💰 LIVE (REAL MONEY)", style="Env.Real.TButton",
+                   command=lambda: _pick("REAL")).pack(
+            side="left", expand=True, fill="x", ipady=4, padx=4)
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(
+            side="left", ipady=4, padx=(4, 0))
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        paper_btn.focus_set()
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+        self.wait_window(win)
+        return choice["v"]
+
+    def _confirm_real_mode(self):
+        """LIVE chosen at START: same safety confirmation as the ENV button
+        (type REAL + optional unlock password, memory only). Returns True
+        and switches ENV to REAL, or False if the user backs out."""
+        from tkinter import simpledialog
+        ans = simpledialog.askstring(
+            "REAL MONEY",
+            "Start LIVE trading? Orders will be placed with real money.\n"
+            "Type REAL to confirm:", parent=self)
+        if ans != "REAL":
+            self._log("LIVE start cancelled — not confirmed. Nothing started.")
+            return False
+        pw = simpledialog.askstring(
+            "Unlock password",
+            "REAL unlock password (OpenD trade password; leave empty if "
+            "your account does not need one):", show="*", parent=self)
+        if pw is None:
+            self._log("LIVE start cancelled at password prompt. Nothing started.")
+            return False
+        self._env_mode = "REAL"
+        self._unlock_pw = pw or None
+        self._env_btn.configure(text="ENV: REAL (LIVE)", style="Env.Real.TButton")
+        self._log("Trading mode = LIVE (REAL MONEY) — this session places LIVE orders.")
+        return True
+
     def _on_auto_toggle(self):
         """AUTO-START checkbox. Enabled = fires unattended 09:30–09:45 ET on
         trading days in the CURRENT env (SIM or REAL). In REAL mode enabling
@@ -1264,6 +1330,22 @@ class BotGUI(tk.Tk):
                   "(click row → pick date → UPDATE SELECTED ROW) or re-add, "
                   "then START again.")
             return
+        # ── TRADING MODE: a manual START always asks LIVE (real money) or
+        #    PAPER and trades in the chosen mode. Unattended auto-start
+        #    cannot ask — it keeps using the current ENV button setting.
+        if not auto:
+            mode = self._ask_trade_mode()
+            if mode is None:
+                self._log("START cancelled — no trading mode chosen.")
+                return
+            if mode == "REAL":
+                if not self._confirm_real_mode():
+                    return
+            else:
+                self._env_mode = "SIM"
+                self._unlock_pw = None
+                self._env_btn.configure(text="ENV: SIM (paper)", style="Env.Sim.TButton")
+                self._log("Trading mode = PAPER (simulated) — no real orders.")
         self.engine_running = True
         self._trading = True
         self._snapshot_rows_dated()
@@ -1425,6 +1507,18 @@ class BotGUI(tk.Tk):
                         self.status_q.put(("log", f"{eng.symbol}: LIMIT sell FAILED: {e}"))
                 else:
                     self.status_q.put(("log", f"{eng.symbol}: no open position — LIMIT ignored."))
+            elif cmd[0] == "REMOVE":
+                eng = cmd[1]
+                if eng.position is not None:
+                    eng._close("removed by user (GUI)")
+                    self.status_q.put(("log", f"{eng.symbol}: MARKET flatten sent before removal."))
+                if eng.position is not None:
+                    self.status_q.put(("log", f"{eng.symbol}: still holds a position — NOT "
+                                              "removed. Check the account, then retry."))
+                else:
+                    if self.engines.get(eng.symbol) is eng:
+                        self.engines.pop(eng.symbol, None)
+                    self.status_q.put(("removed", eng.symbol))
             elif cmd[0] == "EDIT":
                 eng, ch = cmd[1], cmd[2]
                 msgs = []
@@ -1572,8 +1666,14 @@ class BotGUI(tk.Tk):
         ttk.Button(lr, text="PLACE / REPLACE", command=self.limit_sel).pack(side="left")
         ttk.Button(lr, text="📜 10-DAY LOG", command=self._open_history).pack(
             side="left", padx=(10, 0))
-        ttk.Button(right, text="＋ ADD SYMBOL (mid-session)", command=self._open_add_dialog).grid(
-            row=2, column=0, sticky="ew", ipady=4, pady=(6, 8))
+        addrm = ttk.Frame(right)
+        addrm.grid(row=2, column=0, sticky="ew", pady=(6, 8))
+        addrm.columnconfigure(0, weight=1)
+        addrm.columnconfigure(1, weight=1)
+        ttk.Button(addrm, text="＋ ADD SYMBOL (mid-session)", command=self._open_add_dialog).grid(
+            row=0, column=0, sticky="ew", ipady=4, padx=(0, 4))
+        ttk.Button(addrm, text="✕ REMOVE SELECTED", command=self.remove_sel).grid(
+            row=0, column=1, sticky="ew", ipady=4)
 
         ttk.Label(right, text="— Strategy of SELECTED symbol —",
                   font=("Helvetica", 11, "bold")).grid(row=3, column=0, sticky="w")
@@ -1678,7 +1778,7 @@ class BotGUI(tk.Tk):
         return self._sel_map.get(sel[0]) if sel else None
 
     def flatten_all(self):
-        for eng in self.engines.values():
+        for eng in list(self.engines.values()):  # list(): REMOVE may pop concurrently
             if eng.position is not None:
                 self.cmd_q.put(("FLATTEN", eng))
 
@@ -1688,6 +1788,45 @@ class BotGUI(tk.Tk):
             messagebox.showerror("No selection", "Click a row in the monitor first.")
         elif eng.position is not None:
             self.cmd_q.put(("FLATTEN", eng))
+
+    def remove_sel(self):
+        """Monitor: drop the selected symbol from this session AND the trade
+        list (user changed their mind). An open position is flattened at
+        MARKET first; the engine is only removed once flat."""
+        eng = self._sel_engine()
+        if eng is None:
+            messagebox.showerror("No selection", "Click a row in the monitor first.")
+            return
+        if eng.position is not None:
+            msg = (f"{eng.symbol} has an OPEN position.\n\n"
+                   "It will be FLATTENED at MARKET, then the symbol is removed "
+                   "from monitoring and from the trade list.\n\nContinue?")
+        else:
+            msg = (f"Stop monitoring {eng.symbol} and remove it from the trade "
+                   "list? It will not trade this session.")
+        if not messagebox.askyesno("Remove symbol", msg):
+            return
+        self.cmd_q.put(("REMOVE", eng))
+        self._log(f"{eng.symbol}: REMOVE queued — engine drops it on its next sweep.")
+
+    def _drop_symbol_rows(self, symbol):
+        """GUI side of REMOVE: delete the symbol's rows from the trade list
+        and its row from the monitor table."""
+        for r in [r for r in self.cart if r.symbol == symbol]:
+            self.cart.remove(r)
+            try:
+                if self.cart_tree.exists(r.iid):
+                    self.cart_tree.delete(r.iid)
+            except Exception:
+                pass
+        try:
+            for i in self.mon_tree.get_children():
+                if self.mon_tree.item(i, "values")[0] == symbol:
+                    self.mon_tree.delete(i)
+                    self._sel_map.pop(i, None)
+        except Exception:
+            pass
+        self._log(f"{symbol}: removed from monitoring and the trade list.")
 
     def limit_sel(self):
         eng = self._sel_engine()
@@ -1942,6 +2081,8 @@ class BotGUI(tk.Tk):
                 item = self.status_q.get_nowait()
                 if item[0] == "log":
                     self._log(item[1])
+                elif item[0] == "removed":
+                    self._drop_symbol_rows(item[1])
                 elif item[0] == "status":
                     try:
                         self._update_monitor(item[1], item[2])

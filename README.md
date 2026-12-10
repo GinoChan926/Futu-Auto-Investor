@@ -60,7 +60,9 @@ MA-solo mode waits until the range is locked.
 - **Entry order**: LIMIT at `mid + 3%` capped at the ask, tick-rounded ($0.01 below $3,
   $0.05 at/above); MARKET fallback when there are no quotes or the limit doesn't fill
   within `max_order_wait_sec` (90 s).
-- **Sizing**: `max(1, floor(budget / (ask × 100)))`, budget default $500/symbol.
+- **Sizing**: strict budget — `floor(budget / (ask × 100))`, budget default $500/symbol.
+  No minimum-1 override: if `budget < ask × 100` (`n < 1`), no order is placed and the bar
+  is skipped (`BudgetSkip`, subclass of `NoQuoteSkip` — stays SCANNING).
   Fixed-contracts mode uses `contracts` instead — the quote gate still applies.
 - **NEVER BLIND BUY**: no valid two-sided quote (bid/ask missing or ≤ 0) → **no order at all**;
   the bar is skipped and the engine stays SCANNING (`NoQuoteSkip` — explicitly not a
@@ -136,6 +138,13 @@ Notes:
 - FLATTEN and manual LIMIT are never window-gated; LIMIT cancels the resting TP first, then works
   the order; fill detected via position → 0. Manual limit orders adopt the engine's TP slot so the
   poll keeps managing them.
+- **Trading mode on START**: clicking **▶ START TRADING** prompts to choose **PAPER TRADE**
+  (`SIMULATE`) or **LIVE (REAL MONEY)** (`REAL`) (or Cancel) and syncs the top-bar ENV button.
+  LIVE requires typing `REAL` plus the optional unlock password (memory only). Unattended
+  `AUTO-START` cannot prompt and uses the current ENV button setting.
+- **Monitor REMOVE**: **✕ REMOVE SELECTED** (next to **＋ ADD SYMBOL**) drops the selected
+  symbol from live monitoring and the trade list after confirmation. If the symbol has an open
+  position, it is flattened at MARKET first; if flattening fails, the symbol is kept.
 - Row persistence: **nothing auto-saves the cart** — SAVE ROWS writes `trade_rows.json`
   (LOAD re-adds them; mid-session LOAD while trading is blocked), and every START snapshots
   the rows to `trade_rows_YYYY-MM-DD.json` (last 10 kept). Closed-trade history lands in
@@ -196,7 +205,7 @@ grep -E "entry skipped|NEVER BLIND BUY|probing|adopt|retry once|unverifiable|re-
 
 ```bash
 uv run python -m py_compile main.py gui.py
-grep -c "NoQuoteSkip" main.py        # 5  (1 class + 3 raises + 1 except)
+grep -c "NoQuoteSkip" main.py        # 7  (1 class + BudgetSkip subclass/doc + 3 raises + 1 except)
 grep -c "_window_allows" main.py     # 17 (1 def + 12 call sites + comments)
 grep -c "exempt_window" main.py      # 0  (removed 2025-12-08)
 grep -c "_gate_allows\\|_loss_allows\\|_sl_counting_open\\|_check_underlying_touch" main.py  # 0
