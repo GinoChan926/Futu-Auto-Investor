@@ -111,10 +111,14 @@ Notes:
 
 ## 6. TP management
 
-- On fill: resting SELL limit at the tick-rounded `entry × (1 + tp%)`, quantity = contracts held.
-- Changing tp% mid-trade (GUI APPLY) takes effect **immediately**: old order cancelled, new one
-  re-placed at the recomputed price (log: `TP re-armed @ x.xx`). If the TP filled during the
-  re-arm, the GUI reports it instead of double-selling.
+- On fill: resting SELL limit at the tick-rounded `entry × (1 + tp%)`, quantity = contracts held
+  (skipped at entry if the TP selling rule is unticked for that symbol).
+- Changing tp% mid-trade (GUI APPLY) or replacing with a manual LIMIT takes effect **immediately**
+  (<0.5 s): `cancel_and_wait` waits for Futu to confirm the old order is cancelled (freeing locked
+  contracts, reading OpenD's local cache with no extra server rate-limit cost) before placing the
+  new order (with one 1.5 s retry on `Insufficient positions`). Stored `tp_price` updates up front
+  so a transient error never snaps back to the old price. If the TP filled during the cancel, the
+  GUI reports it instead of double-selling.
 
 ## 7. Config reference
 
@@ -135,12 +139,15 @@ Notes:
 - One row per symbol; tp% and budget editable; APPLY pushes changes (TP re-arm included).
 - Exit checkboxes labelled per rule ("2 consecutive closes vs 9EMA", "1 close vs 21EMA", …;
   rule 6 reads "1 close ±0.4R vs trigger close").
-- FLATTEN and manual LIMIT are never window-gated; LIMIT cancels the resting TP first, then works
-  the order; fill detected via position → 0. Manual limit orders adopt the engine's TP slot so the
-  poll keeps managing them.
+- FLATTEN and manual LIMIT are never window-gated and execute within ~0.5 s of clicking; both
+  wait for the resting TP cancel to confirm (`cancel_and_wait`) before sending the new sell order.
+  If a close fails or is unconfirmed, the position stays visible in the monitor (not marked `DONE`)
+  so you can retry FLATTEN. Manual limit orders adopt the engine's TP slot so the poll keeps
+  managing them.
 - **Trading mode on START**: clicking **▶ START TRADING** prompts to choose **PAPER TRADE**
   (`SIMULATE`) or **LIVE (REAL MONEY)** (`REAL`) (or Cancel) and syncs the top-bar ENV button.
-  LIVE requires typing `REAL` plus the optional unlock password (memory only). Unattended
+  LIVE requires typing `REAL` plus the optional unlock password (memory only). While a session is
+  running, the top-bar ENV button is locked to prevent accidental mid-session confusion. Unattended
   `AUTO-START` cannot prompt and uses the current ENV button setting.
 - **Monitor REMOVE**: **✕ REMOVE SELECTED** (next to **＋ ADD SYMBOL**) drops the selected
   symbol from live monitoring and the trade list after confirmation. If the symbol has an open
@@ -178,9 +185,11 @@ grep -E "entry skipped|NEVER BLIND BUY|probing|adopt|retry once|unverifiable|re-
 
 - SIMULATE fills take 8–12 s and may fill mid-bar; one observed fill **below** bid
   (TSLA 1.67 vs 1.78) — Futu quirk, do not code around it.
-- `Trader.cancel` has a `modify_order(ModifyOrderOp.CANCEL)` fallback for builds without
-  `cancel_order` (warns on cancel failure, then tries the modify path).
-- ~10 option-data requests / 30 s — chain snapshots are cached.
+- `Trader.cancel` falls back to `modify_order(ModifyOrderOp.CANCEL)` on builds without
+  `cancel_order` and logs warnings on non-OK return codes; `unlock_trade` also checks its return
+  code and logs an error if unlocking fails.
+- ~10 option-data requests / 30 s — chain snapshots are cached (60 s TTL) and the setup panel's
+  30 s refresh timer cancels any prior timer and stops once monitoring starts.
 - An order rejected while the market is closed reports a misleading "price precision" error —
   check the clock first.
 - **Orphan lesson (Nov 18)**: orphaned option positions merge into net qty, so the engine sells the

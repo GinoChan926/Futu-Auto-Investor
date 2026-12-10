@@ -677,9 +677,18 @@ class BotGUI(tk.Tk):
         self._chain_sym, self._chain_exp = s, expiry
         self._update_est()
         self._log(f"Chain {s} {expiry}: {len(calls)} calls / {len(puts)} puts.")
-        self.after(30000, self._maybe_refresh_chain)
+        prev_id = getattr(self, "_chain_refresh_after", None)
+        if prev_id is not None:
+            try:
+                self.after_cancel(prev_id)
+            except Exception:
+                pass
+        self._chain_refresh_after = self.after(30000, self._maybe_refresh_chain)
 
     def _maybe_refresh_chain(self):
+        self._chain_refresh_after = None
+        if self.monitoring:
+            return
         try:
             if self._sym() != self._chain_sym or self._expiry_sel() != self._chain_exp:
                 return
@@ -1170,6 +1179,7 @@ class BotGUI(tk.Tk):
                 pass
         self._build_setup_frame(self.main)
         self.start_btn.configure(state="normal")
+        self._env_btn.configure(state="normal")
         self.log.configure(height=4)
         for row in self.cart:
             if not self.cart_tree.exists(row.iid):
@@ -1182,10 +1192,14 @@ class BotGUI(tk.Tk):
                   "session (refresh expiries if the guard flags them).")
 
     def _on_env_toggle(self):
-        """ENV button: SIM (paper) <-> REAL (live). REAL demands typing REAL
-        plus the optional unlock password (memory only, never written to
-        disk). Running engines keep the env they were started with; the
-        setting applies from the next START."""
+        """ENV button: SIM (paper) <-> REAL (live). Locked while a session is
+        running so the user is never misled about the active mode. REAL
+        demands typing REAL plus the optional unlock password (memory only,
+        never written to disk)."""
+        if self.engine_running:
+            self._log(f"ENV is locked ({self._env_mode}) while a session is running — "
+                      "cannot switch mid-session.")
+            return
         from tkinter import simpledialog
         if self._env_mode == "REAL":
             self._env_mode = "SIM"
@@ -1351,6 +1365,7 @@ class BotGUI(tk.Tk):
         self._snapshot_rows_dated()
         self._session_live = True
         self.start_btn.configure(state="disabled")
+        self._env_btn.configure(state="disabled")
         self._log(f"Starting {len(self.cart)} engine(s) — each with its own strategy.")
         self.engine_thread = threading.Thread(target=self._worker, daemon=True)
         self.engine_thread.start()
@@ -1468,10 +1483,36 @@ class BotGUI(tk.Tk):
                         if eng.position is not None:
                             eng.eod_flat()
                     self.status_q.put(("log", "12:00 ET — hard flatten executed."))
-                # minute-aligned cadence (mirrors main.py CLI loop)
+                # minute-aligned cadence (mirrors main.py CLI loop), but wake
+                # every 0.5s to process manual GUI commands (FLATTEN / LIMIT /
+                # REMOVE / EDIT) immediately without extra OpenD kline queries
                 _sl = cfg0.poll_sec
                 _sl = ((1 - int(time.time())) % _sl) or _sl
-                time.sleep(_sl)
+                _wake = time.time() + _sl
+                while time.time() < _wake:
+                    _did = False
+                    try:
+                        while True:
+                            self._do_cmd(self.cmd_q.get_nowait())
+                            _did = True
+                    except queue.Empty:
+                        pass
+                    try:
+                        while True:
+                            row = self.new_row_q.get_nowait()
+                            try:
+                                _spawn(row, "(added mid-session — catches up range from history)")
+                                _did = True
+                            except Exception as e:
+                                self.status_q.put(("log", f"{row.symbol} failed to start: {e}"))
+                    except queue.Empty:
+                        pass
+                    if _did:
+                        self.status_q.put(("status", "running",
+                                           [self._snap(eng) for eng in engines.values()]))
+                    _rem = _wake - time.time()
+                    if _rem > 0:
+                        time.sleep(min(0.5, _rem))
         except Exception as e:
             logging.getLogger().critical("ENGINE CRASHED", exc_info=True)
             self.status_q.put(("log", f"ENGINE CRASHED: {e}"))
@@ -1496,13 +1537,31 @@ class BotGUI(tk.Tk):
                 eng, px = cmd[1], cmd[2]
                 if eng.position is not None:
                     try:
-                        if eng.position.get("tp_order_id"):
-                            eng.trader.cancel(eng.position.pop("tp_order_id"))
-                        oid = eng.trader.place(eng.position["option_code"], bot.TrdSide.SELL,
-                                               int(eng.position["qty"]), px, remark="ob-manual")
-                        eng.position["tp_order_id"] = oid
-                        eng.position["tp_price"] = px
-                        self.status_q.put(("log", f"{eng.symbol}: manual limit sell {px:.2f} (id {oid})."))
+                        pos = eng.position
+                        pos["tp_price"] = px  # never snap back to the old price on next poll
+                        if pos.get("tp_order_id"):
+                            old_oid = pos.pop("tp_order_id")
+                            _cancel = getattr(eng.trader, "cancel_and_wait", eng.trader.cancel)
+                            _cancel(old_oid)
+                        held = eng.trader.position_qty(pos["option_code"])
+                        if held is not None and held <= 0:
+                            self.status_q.put(("log",
+                                               f"{eng.symbol}: already flat (previous order filled) — LIMIT not placed."))
+                        else:
+                            qty = int(held) if held else int(pos["qty"])
+                            try:
+                                oid = eng.trader.place(pos["option_code"], bot.TrdSide.SELL,
+                                                       qty, px, remark="ob-manual")
+                            except Exception as e1:
+                                if "insufficient" in str(e1).lower():
+                                    time.sleep(1.5)
+                                    oid = eng.trader.place(pos["option_code"], bot.TrdSide.SELL,
+                                                           qty, px, remark="ob-manual")
+                                else:
+                                    raise
+                            pos["tp_order_id"] = oid
+                            pos["tp_price"] = px
+                            self.status_q.put(("log", f"{eng.symbol}: manual limit sell {px:.2f} (id {oid})."))
                     except Exception as e:
                         self.status_q.put(("log", f"{eng.symbol}: LIMIT sell FAILED: {e}"))
                 else:
@@ -1539,9 +1598,11 @@ class BotGUI(tk.Tk):
                 if eng.position is not None and ch["tp"] != old_tp:
                     pos = eng.position
                     px = bot._tick_round(float(pos["entry_price"]) * (1 + ch["tp"]))
+                    pos["tp_price"] = px  # never snap back to old TP on next poll
                     if pos.get("tp_order_id"):
                         try:
-                            eng.trader.cancel(pos["tp_order_id"])
+                            _cancel = getattr(eng.trader, "cancel_and_wait", eng.trader.cancel)
+                            _cancel(pos["tp_order_id"])
                         except Exception:
                             pass
                         pos["tp_order_id"] = None
@@ -1550,8 +1611,16 @@ class BotGUI(tk.Tk):
                         msgs.append("TP filled during re-arm — nothing re-placed")
                     elif eng._rule("tp"):
                         try:
-                            oid = eng.trader.place(pos["option_code"], bot.TrdSide.SELL,
-                                                   int(pos["qty"]), px, remark="ob-takeprofit")
+                            try:
+                                oid = eng.trader.place(pos["option_code"], bot.TrdSide.SELL,
+                                                       int(pos["qty"]), px, remark="ob-takeprofit")
+                            except Exception as e1:
+                                if "insufficient" in str(e1).lower():
+                                    time.sleep(1.5)
+                                    oid = eng.trader.place(pos["option_code"], bot.TrdSide.SELL,
+                                                           int(pos["qty"]), px, remark="ob-takeprofit")
+                                else:
+                                    raise
                             pos["tp_order_id"] = oid
                             pos["tp_price"] = px
                             msgs.append(f"TP re-armed @ {px:.2f} immediately")
@@ -1605,6 +1674,13 @@ class BotGUI(tk.Tk):
         if self.monitoring:
             return
         self.monitoring = True
+        prev_id = getattr(self, "_chain_refresh_after", None)
+        if prev_id is not None:
+            try:
+                self.after_cancel(prev_id)
+            except Exception:
+                pass
+            self._chain_refresh_after = None
         for ch in self.main.winfo_children():
             ch.destroy()
         self.main.columnconfigure(0, weight=5)

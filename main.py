@@ -276,8 +276,11 @@ class Trader:
         self.tc = self._open_trade_ctx()
         if cfg.unlock_password:
             try:
-                self.tc.unlock_trade(cfg.unlock_password)
-                self.log.info("trade unlocked")
+                res = self.tc.unlock_trade(cfg.unlock_password)
+                if isinstance(res, tuple) and len(res) >= 2 and res[0] != RET_OK:
+                    self.log.error("unlock_trade FAILED: %s — check your trade password!", res[1])
+                else:
+                    self.log.info("trade unlocked")
             except Exception as e:
                 self.log.warning("unlock_trade failed: %s", e)
         self.acc_id = cfg.acc_id or self._resolve_acc_id()
@@ -577,14 +580,51 @@ class Trader:
                                              **self._akk())
             if ret != RET_OK:
                 self.log.warning("cancel_order(%s) failed: %s", oid, data)
-        except AttributeError:                                # very old futu-api
+        except AttributeError:                                # futu-api without cancel_order
             try:
-                self.tc.modify_order(ModifyOrderOp.CANCEL, oid, 0, 0,
-                                     trd_env=self.cfg.trd_env, **self._akk())
+                res = self.tc.modify_order(ModifyOrderOp.CANCEL, oid, 0, 0,
+                                           trd_env=self.cfg.trd_env, **self._akk())
+                if isinstance(res, tuple) and len(res) >= 2 and res[0] != RET_OK:
+                    self.log.warning("modify-cancel(%s) failed: %s", oid, res[1])
             except Exception as e:
                 self.log.warning("modify-cancel failed: %s", e)
         except Exception as e:
             self.log.warning("cancel error: %s", e)
+
+    def cancel_and_wait(self, oid, timeout=10.0):
+        """Cancel an order and wait until Futu confirms it is no longer
+        working (releasing locked contracts before a close or replacement
+        sell order). Returns 'CANCELLED', 'FILLED', 'TIMEOUT', or 'UNKNOWN'."""
+        if not oid or str(oid).startswith("DRY"):
+            return "CANCELLED"
+        self.cancel(oid)
+        if self.cfg.dry_run or not hasattr(self, "tc") or self.tc is None:
+            return "CANCELLED" if self.cfg.dry_run else "UNKNOWN"
+        done_cancel = (OrderStatus.CANCELLED_ALL, OrderStatus.CANCELLED_PART,
+                       OrderStatus.DELETED, OrderStatus.DISABLED,
+                       OrderStatus.FAILED, OrderStatus.SUBMIT_FAILED,
+                       OrderStatus.TIMEOUT)
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                ret, df = self.tc.order_list_query(trd_env=self.cfg.trd_env, **self._akk())
+            except Exception as e:
+                self.log.warning("cancel_and_wait(%s) query failed: %s", oid, e)
+                return "UNKNOWN"
+            if ret == RET_OK:
+                if df is None or not len(df) or "order_id" not in df.columns:
+                    return "UNKNOWN"
+                row = df[df["order_id"] == oid]
+                if not len(row):
+                    return "UNKNOWN"
+                st = row.iloc[0]["order_status"]
+                if _same(st, OrderStatus.FILLED_ALL):
+                    return "FILLED"
+                if any(_same(st, s) for s in done_cancel):
+                    return "CANCELLED"
+            time.sleep(0.3)
+        self.log.warning("cancel_and_wait(%s): still active after %.1fs", oid, timeout)
+        return "TIMEOUT"
 
     def _position_snapshot(self, code):
         """(qty, avg_cost) from the account; (None, None) if unknown."""
@@ -610,7 +650,7 @@ class Trader:
         return held
 
     # ---- position lifecycle ----
-    def open_position(self, stock_code, direction, spot, R=None, cfg=None):
+    def open_position(self, stock_code, direction, spot, R=None, cfg=None, place_tp=True):
         cfg = cfg or self.cfg
         # 1) resolve the contract (engine cfg — per-symbol strike/expiry/budget)
         if cfg.option_code:
@@ -723,10 +763,12 @@ class Trader:
 
         # 6) resting take-profit limit at fill × (1 + tp_pct)
         tp = _tick_round(entry * (1 + cfg.tp_pct))
-        tp_oid = self.place(opt_code, TrdSide.SELL, n, tp, remark="ob-takeprofit")
+        tp_oid = (self.place(opt_code, TrdSide.SELL, n, tp, remark="ob-takeprofit")
+                  if place_tp else None)
         self.log.info("OPENED %s %s x%d entry=%s tp=%s spot0=%.2f R=%s",
-                      direction, opt_code, n, entry, tp, entry_spot,
-                      f"{R:.2f}" if R else "n/a")
+                      direction, opt_code, n, entry,
+                      tp if place_tp else f"{tp} (TP rule OFF — not placed)",
+                      entry_spot, f"{R:.2f}" if R else "n/a")
         return {"option_code": opt_code, "stock_code": stock_code,
                 "direction": direction, "qty": n,
                 "entry_price": entry, "tp_price": tp, "tp_order_id": tp_oid,
@@ -736,12 +778,14 @@ class Trader:
     def close_position(self, pos, reason=""):
         code, qty = pos["option_code"], int(pos["qty"])
         if pos.get("tp_order_id"):
-            self.cancel(pos["tp_order_id"])  # remove resting TP first
+            st = self.cancel_and_wait(pos["tp_order_id"])  # wait for TP cancel to free contracts
+            if st in ("CANCELLED", "FILLED"):
+                pos["tp_order_id"] = None
         held = self.position_qty(code)
         if held is not None and held <= 0:
             self.log.info("%s already flat (take-profit likely hit)", code)
             self._dry_qty[code] = 0
-            return
+            return True
         if self.cfg.dry_run:
             self._dry_qty[code] = 0
             px = None
@@ -761,11 +805,25 @@ class Trader:
             else:
                 self.log.info("[DRY] MARKET close %s x%s (%s) — no live option quote, "
                               "P/L unknown", code, qty, reason)
-            return
+            return True
         qty = int(held) if held else qty
         try:
-            oid = self.place(code, TrdSide.SELL, qty, 0.0,
-                             otype=OrderType.MARKET, remark="ob-exit")
+            try:
+                oid = self.place(code, TrdSide.SELL, qty, 0.0,
+                                 otype=OrderType.MARKET, remark="ob-exit")
+            except Exception as e1:
+                if "insufficient" in str(e1).lower():
+                    # broker may still be releasing contracts from the cancelled TP
+                    time.sleep(1.5)
+                    held2 = self.position_qty(code)
+                    if held2 is not None and held2 <= 0:
+                        self.log.info("%s already flat on retry (take-profit likely hit)", code)
+                        return True
+                    qty = int(held2) if held2 else qty
+                    oid = self.place(code, TrdSide.SELL, qty, 0.0,
+                                     otype=OrderType.MARKET, remark="ob-exit")
+                else:
+                    raise
             ok, avg = self.wait_filled(oid, self.cfg.max_order_wait_sec)
             entry = float(pos.get("entry_price") or 0)
             if ok and avg and entry > 0:
@@ -776,8 +834,11 @@ class Trader:
             if not ok:
                 self.log.critical("close order %s not confirmed for %s — "
                                   "CHECK THE ACCOUNT MANUALLY", oid, code)
+                return False
+            return True
         except Exception as e:
             self.log.critical("market close failed (%s) — CLOSE THE POSITION MANUALLY", e)
+            return False
 
     def close(self):
         for ctx in (self.tc, self.qc):
@@ -1056,8 +1117,10 @@ class SymbolEngine:
             cfg = replace(cfg, option_code=opt_code)
 
         try:
-            pos = self.trader.open_position(self.code, direction, float(bar.close),
-                                            R=self.R, cfg=cfg)
+            kw = {"R": self.R, "cfg": cfg}
+            if not self._rule("tp"):
+                kw["place_tp"] = False
+            pos = self.trader.open_position(self.code, direction, float(bar.close), **kw)
             if pos:
                 self.traded_today = True
         except NoQuoteSkip as e:
@@ -1291,11 +1354,18 @@ class SymbolEngine:
 
     def _close(self, reason):
         self.log.info("*** EXIT: %s ***", reason)
+        ok = True
         try:
-            self.trader.close_position(self.position, reason)
+            res = self.trader.close_position(self.position, reason)
+            if res is False:
+                ok = False
         except Exception as e:
             self.log.error("closing failed (%s) — CHECK THE ACCOUNT MANUALLY", e)
-        self._after_close(reason)
+        if ok:
+            self._after_close(reason)
+        else:
+            self.log.error("%s close NOT confirmed — keeping position open in monitor "
+                           "so you can retry FLATTEN", self.code)
 
     # ── protection window (first 60 min after fill) ──────────────────────
     def _current_exit_price(self):
@@ -1477,11 +1547,18 @@ class SymbolEngine:
     def eod_flat(self):
         if self.position is not None:
             self.log.info("hard flat at %s", self.cfg.eod_flat_hhmm)
+            ok = True
             try:
-                self.trader.close_position(self.position, "EOD")
+                res = self.trader.close_position(self.position, "EOD")
+                if res is False:
+                    ok = False
             except Exception as e:
                 self.log.error("EOD close failed: %s", e)
-            self._after_close("EOD hard flat (%s)" % self.cfg.eod_flat_hhmm)
+            if ok:
+                self._after_close("EOD hard flat (%s)" % self.cfg.eod_flat_hhmm)
+            else:
+                self.log.error("%s EOD close NOT confirmed — keeping position visible in monitor "
+                               "so you can FLATTEN manually", self.code)
         self.state = "DONE"
 
     def disable(self, reason):
