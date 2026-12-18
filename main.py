@@ -952,6 +952,13 @@ class SymbolEngine:
                 self.on_bar(bar, now_et)
             except Exception:
                 self.log.exception("bar handling error at %s", bar.time_key)
+        # touch-based 0.4R exit (止賺 + 止蝕) — poll level, executes immediately
+        # on intrabar touch without waiting for the 1-min candle to close
+        if self.position is not None:
+            try:
+                self._check_r04_live_touch(sess, cutoff)
+            except Exception:
+                self.log.exception("0.4R live-touch check error")
         # first hour only — after this, manage open positions only, never enter
         ch, cm = map(int, self.cfg.entry_cutoff_hhmm.split(":"))
         if self.state == "SCANNING" and \
@@ -1156,6 +1163,106 @@ class SymbolEngine:
     def _rule(self, key):
         return bool(self.gui_rules.get(key, True))
 
+    def _in_protection_window(self):
+        pu = getattr(self, "protection_until", None)
+        if pu is None:
+            return False
+        try:
+            in_win = datetime.now() < pu
+        except TypeError:
+            try:
+                in_win = not (datetime.now(TZ_NY) >= pu)
+            except Exception:
+                in_win = True
+        except Exception:
+            in_win = True
+        if not in_win and not getattr(self, "_protection_expired", False):
+            self._protection_expired = True
+            self.log.info("protection window expired — all rules now fire "
+                          "both ways (profit or loss)")
+        return in_win
+
+    def _eval_r04_touch(self, hi, lo):
+        """Rule 6 — 0.4R touch-basis (止賺 + 止蝕): exit whenever the stock
+        price touches ±0.4R vs trigger-candle close (or entry_spot fallback).
+        Favorable side rides _window_allows (profit-only in-window, both ways
+        after); adverse side is frozen in-window and fires once the window ends."""
+        if self.position is None or self.state not in (LONG, SHORT):
+            return
+        if not self._rule("r04") or self.cfg.underlying_exit_r <= 0:
+            return
+        pos = self.position
+        ref = pos.get("trig_close") or pos.get("entry_spot")
+        r_val = pos.get("R")
+        if not ref or not r_val:
+            return
+        ref_f = float(ref)
+        thr = float(r_val) * self.cfg.underlying_exit_r
+        ref_lbl = "trig-close" if pos.get("trig_close") else "entry-spot"
+        up_lvl = ref_f + thr - 1e-9
+        dn_lvl = ref_f - thr + 1e-9
+        if pos["direction"] == LONG:
+            if hi is not None and float(hi) >= up_lvl:           # favorable (止賺) — CALL
+                reason = ("stock touched %.2f vs %s %.2f +%.2f (0.4R)"
+                          % (float(hi), ref_lbl, ref_f, thr))
+                if self._window_allows("r04", reason):
+                    return self._close(reason)
+            if self.position is not None and lo is not None and float(lo) <= dn_lvl:  # adverse (止蝕) — CALL
+                reason = ("stock touched %.2f vs %s %.2f -%.2f (0.4R)"
+                          % (float(lo), ref_lbl, ref_f, thr))
+                if not self._in_protection_window():
+                    return self._close(reason)
+                self._log_block_once(
+                    "r04:adv",
+                    f"{reason} — HELD (0.4R adverse frozen in-window)")
+        else:
+            if lo is not None and float(lo) <= dn_lvl:           # favorable (止賺) — PUT
+                reason = ("stock touched %.2f vs %s %.2f -%.2f (0.4R)"
+                          % (float(lo), ref_lbl, ref_f, thr))
+                if self._window_allows("r04", reason):
+                    return self._close(reason)
+            if self.position is not None and hi is not None and float(hi) >= up_lvl:  # adverse (止蝕) — PUT
+                reason = ("stock touched %.2f vs %s %.2f +%.2f (0.4R)"
+                          % (float(hi), ref_lbl, ref_f, thr))
+                if not self._in_protection_window():
+                    return self._close(reason)
+                self._log_block_once(
+                    "r04:adv",
+                    f"{reason} — HELD (0.4R adverse frozen in-window)")
+
+    def _check_r04_live_touch(self, sess=None, cutoff=None):
+        """Intrabar 0.4R touch check run on every poll (every 10s), so a touch
+        executes immediately without waiting for the 1-min candle to close."""
+        if self.position is None or self.state not in (LONG, SHORT):
+            return
+        if not self._rule("r04") or self.cfg.underlying_exit_r <= 0:
+            return
+        # (a) live stock quote (real-time touch right now)
+        px = None
+        try:
+            s = self.trader.snapshot(self.code)
+            v = float(s["last_price"]) if s is not None else 0.0
+            if v > 0:
+                px = v
+        except Exception:
+            px = None
+        if px is not None:
+            self._eval_r04_touch(px, px)
+            if self.position is None:
+                return
+        # (b) currently forming 1-min bar in sess (if strictly post-fill), in
+        # case price touched between 10s snapshots within the current minute
+        if sess is not None and cutoff is not None and len(sess):
+            try:
+                fill_at = self.position["opened_at"].replace(tzinfo=None)
+                forming = sess[(sess["time_key"] > cutoff)
+                               & (sess["time_key"] - timedelta(minutes=1) >= fill_at)]
+                if len(forming):
+                    self._eval_r04_touch(float(forming["high"].max()),
+                                         float(forming["low"].min()))
+            except Exception:
+                pass
+
     def check_exit(self, bar):
         pos = self.position
         held = self.trader.position_qty(pos["option_code"])
@@ -1275,29 +1382,9 @@ class SymbolEngine:
                               "next bearish close starts count 1", c)
             if self._rule("range") and self.cnt_rng >= 2:
                 return self._close("2 bearish closes below opening low")
-            # rule 6 — 0.4R close-basis (user ruling 2025-12-08): the STOCK
-            # CLOSE vs the trigger-candle close (± R×0.4), completed candles
-            # only. Favorable side rides the unified window gate; the adverse
-            # side is frozen in-window and fires once the window ends.
-            if self._rule("r04") and self.cfg.underlying_exit_r > 0:
-                ref = pos.get("trig_close") or pos.get("entry_spot")
-                r_val = pos.get("R")
-                if ref and r_val:
-                    thr = float(r_val) * self.cfg.underlying_exit_r
-                    if c >= float(ref) + thr:      # favorable — CALL winning
-                        reason = ("stock closed %.2f vs trig-close %.2f +%.2f (0.4R)"
-                                  % (c, float(ref), thr))
-                        if self._window_allows("r04", reason):
-                            return self._close(reason)
-                    elif c <= float(ref) - thr:    # adverse — CALL losing
-                        reason = ("stock closed %.2f vs trig-close %.2f -%.2f (0.4R)"
-                                  % (c, float(ref), thr))
-                        pu = getattr(self, "protection_until", None)
-                        if pu is None or getattr(self, "_protection_expired", False):
-                            return self._close(reason)
-                        self._log_block_once(
-                            "r04:adv",
-                            f"{reason} — HELD (0.4R adverse frozen in-window)")
+            # rule 6 — 0.4R touch-basis (止賺 + 止蝕): stock high/low touching
+            # ±0.4R vs trigger-candle close (or entry_spot fallback)
+            self._eval_r04_touch(bar.high, bar.low)
         else:
             bull = c > o
             if self._rule("ema21") and bull and c > bar.ema21:
@@ -1329,28 +1416,9 @@ class SymbolEngine:
                               "next bullish close starts count 1", c)
             if self._rule("range") and self.cnt_rng >= 2:
                 return self._close("2 bullish closes above opening high")
-            # rule 6 — 0.4R close-basis mirror (PUT): favorable = close below
-            # the trigger-close level; adverse = close above it, frozen
-            # in-window and fired once the window ends.
-            if self._rule("r04") and self.cfg.underlying_exit_r > 0:
-                ref = pos.get("trig_close") or pos.get("entry_spot")
-                r_val = pos.get("R")
-                if ref and r_val:
-                    thr = float(r_val) * self.cfg.underlying_exit_r
-                    if c <= float(ref) - thr:      # favorable — PUT winning
-                        reason = ("stock closed %.2f vs trig-close %.2f -%.2f (0.4R)"
-                                  % (c, float(ref), thr))
-                        if self._window_allows("r04", reason):
-                            return self._close(reason)
-                    elif c >= float(ref) + thr:    # adverse — PUT losing
-                        reason = ("stock closed %.2f vs trig-close %.2f +%.2f (0.4R)"
-                                  % (c, float(ref), thr))
-                        pu = getattr(self, "protection_until", None)
-                        if pu is None or getattr(self, "_protection_expired", False):
-                            return self._close(reason)
-                        self._log_block_once(
-                            "r04:adv",
-                            f"{reason} — HELD (0.4R adverse frozen in-window)")
+            # rule 6 — 0.4R touch-basis mirror (PUT): stock low/high touching
+            # ±0.4R vs trigger-candle close (or entry_spot fallback)
+            self._eval_r04_touch(bar.high, bar.low)
 
     def _close(self, reason):
         self.log.info("*** EXIT: %s ***", reason)

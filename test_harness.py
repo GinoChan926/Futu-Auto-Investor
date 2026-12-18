@@ -823,13 +823,13 @@ def t_touch_short_bars():
     enter_position(eng, tr, direction="SHORT")
     eng.position.update(entry_price=1.00, entry_spot=100.0, R=1.2,
                         opened_at=datetime(2025, 11, 21, 9, 40))
-    b = ns(ts(45), 99.9, 100.1, 99.40, 99.5, ema9=100.0, ema21=98.0,
-           ma30=98.0, ma50=97.0, ma100=96.0)   # close 99.5 ≤ 100.0−0.48 → r6 fires
+    b = ns(ts(45), 99.9, 100.1, 99.40, 99.7, ema9=100.0, ema21=98.0,
+           ma30=98.0, ma50=97.0, ma100=96.0)   # low 99.40 ≤ 100.0−0.48 (close 99.7 inside) → r6 touch fires
     eng.on_bar(b, aware(9, 46))
     expect(eng.position is None and eng.state == "DONE",
-           "SHORT close-basis 0.4R closed")
+           "SHORT touch-basis 0.4R closed")
     expect(saw("(0.4R)"), "EXIT reason")
-    expect(saw("stock closed"), "close-basis reason")
+    expect(saw("stock touched"), "touch-basis reason")
 
 
 def t_touch_short_quote():
@@ -1351,7 +1351,7 @@ def t_rearm_ma50_range_resets():
     enter_position(eng, tr)
     eng.protection_until = bot.datetime.now() - timedelta(seconds=1)
     eng.gui_rules["ma50"] = False   # rule 4 is single-close now — keep off; re-arm test = range only
-    eng.position.update(entry_spot=98.0)   # keep 0.4R close-basis quiet (thr 0.8 → adverse ≤ 97.2)
+    eng.gui_rules["r04"] = False    # isolate range re-arm from 0.4R wick touch
     b2 = ns(ts(48), 101.0, 101.1, 97.4, 97.5, ema21=96.0, ema9=98.5,
             ma30=96.0, ma50=100.0, ma100=96.0)
     eng.on_bar(b2, aware(9, 48))
@@ -1411,6 +1411,7 @@ def t_short_rule2_counters():
     lock_range(eng)
     enter_position(eng, tr, direction="SHORT")
     eng.protection_until = bot.datetime.now() - timedelta(seconds=1)
+    eng.gui_rules["r04"] = False    # isolate SHORT rule 2 counter from 0.4R low wick
     b = ns(ts(45), 99.0, 100.6, 98.9, 100.5, ema21=102.0, ema9=100.0,
            ma30=102.0, ma50=101.0, ma100=104.0)
     eng.on_bar(b, aware(9, 46))
@@ -1427,6 +1428,7 @@ def t_short_range2_fire():
     lock_range(eng)
     enter_position(eng, tr, direction="SHORT")
     eng.protection_until = bot.datetime.now() - timedelta(seconds=1)
+    eng.gui_rules["r04"] = False    # isolate SHORT rule 7 counter from 0.4R low wick
     b = ns(ts(45), 99.0, 100.6, 98.9, 100.5, ema21=101.0, ema9=101.0,
            ma30=102.0, ma50=101.0, ma100=106.0)
     eng.on_bar(b, aware(9, 46))
@@ -1505,6 +1507,7 @@ def t_profit_rules_fire_in_window():
     lock_range(eng2)
     enter_position(eng2, tr2)
     eng2.protection_until = bot.datetime.now() + timedelta(minutes=30)
+    eng2.gui_rules["r04"] = False   # isolate rule 2 ×2 counter from 0.4R high wick
     b2 = ns(ts(45), 101.0, 101.1, 99.4, 99.5, ema21=98.0, ema9=100.0,
             ma30=98.0, ma50=97.0, ma100=96.0)
     eng2.on_bar(b2, aware(9, 46))
@@ -2705,13 +2708,13 @@ def p3_touch_exit_bar():
     eng.position.update(entry_price=1.00, entry_spot=100.0, R=1.2,
                         opened_at=datetime(2025, 11, 21, 9, 40))
     eng.trader.snap = pd.Series(dict(bid_price=1.10, ask_price=1.20, last_price=1.15))
-    b = ns(ts(41), 100.1, 100.60, 100.0, 100.5, ema9=101.0, ema21=101.0,
-           ma30=101.0, ma50=101.0, ma100=101.0)   # close 100.5 ≥ 100.0+0.48 → r6 fires
+    b = ns(ts(41), 100.1, 100.60, 100.0, 100.3, ema9=101.0, ema21=101.0,
+           ma30=101.0, ma50=101.0, ma100=101.0)   # high 100.60 ≥ 100.0+0.48 (close 100.3 inside) → r6 touch fires
     eng.on_bar(b, aware(9, 46))
     expect(eng.position is None and eng.state == "DONE",
-           "bar close-basis 0.4R → closed")
+           "bar touch-basis 0.4R → closed")
     expect(saw("*** EXIT") and saw("(0.4R)"), "EXIT reason logged")
-    expect(saw("stock closed"), "close-basis reason")
+    expect(saw("stock touched"), "touch-basis reason")
 
 
 def p3_touch_exit_quote_fallback():
