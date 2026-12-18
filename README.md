@@ -91,7 +91,7 @@ gated. Counters keep counting while a rule is HELD.
 | 4 | 1 close vs 50MA | fires only in profit | fires both ways |
 | 4a | 1 close vs 30MA | fires only in profit | fires both ways |
 | 5 | 1 close vs 100MA | fires only in profit | fires both ways |
-| 6 | 0.4R close-basis: stock **close** vs trigger-candle close ± 0.4R (completed candles only) | favorable side profit-only; adverse side frozen | both sides fire |
+| 6 | 0.4R touch-basis: stock **touches** trigger-candle close ± 0.4R (live quote + post-fill bar high/low) | favorable side profit-only; adverse side frozen | both sides fire |
 | 7 | 2 cumulative closes beyond the opening-range edge | **ungated** — counts + fires from minute 0, profit or loss | same |
 | 8 | Manual FLATTEN / LIMIT; 12:00 hard flat | never gated | never gated |
 
@@ -101,10 +101,12 @@ Notes:
   close back across the 9EMA / range edge zeroes that count. Re-arm guard: any tick change of the
   9EMA / 50MA / range rules resets that counter — needs 2 fresh closes.
 - Sub-tick tolerance: profit means exit price > entry + 0.001; break-even is ±0.001 → HELD.
-- Rule 6 is judged on the **stock's closing price vs the trigger candle's close** (`trig_close`,
-  falling back to the fill spot), never intrabar touches. Favorable = the direction the option is
-  winning (LONG: close ≥ ref + thr; PUT: close ≤ ref − thr); adverse is the losing direction.
-  Adverse fires after the window even when the option is losing — this is the IREN-class fix.
+- Rule 6 is judged on **stock price touching ±0.4R vs the trigger candle's close** (`trig_close`,
+  falling back to the fill spot): checked intrabar on every 10 s poll via live stock quote and any
+  post-fill forming 1-min bar, plus each completed post-fill bar's `high` / `low` to catch wicks
+  between polls. Favorable = the direction the option is winning (LONG: touch ≥ ref + thr; PUT:
+  touch ≤ ref − thr); adverse is the losing direction. Adverse fires after the window even when
+  the option is losing — this is the IREN-class fix.
 - Rule 1 is implemented by the resting TP limit. "Entry spot" is still captured at fill for
   logging only.
 - Pre-fill ruling B: bars closed before the entry fill never feed counters or MA/0.4R checks.
@@ -138,7 +140,7 @@ Notes:
 
 - One row per symbol; tp% and budget editable; APPLY pushes changes (TP re-arm included).
 - Exit checkboxes labelled per rule ("2 consecutive closes vs 9EMA", "1 close vs 21EMA", …;
-  rule 6 reads "1 close ±0.4R vs trigger close").
+  rule 6 reads "Stock touches ±0.4R vs trigger close").
 - FLATTEN and manual LIMIT are never window-gated and execute within ~0.5 s of clicking; both
   wait for the resting TP cancel to confirm (`cancel_and_wait`) before sending the new sell order.
   If a close fails or is unconfirmed, the position stays visible in the monitor (not marked `DONE`)
@@ -215,11 +217,11 @@ grep -E "entry skipped|NEVER BLIND BUY|probing|adopt|retry once|unverifiable|re-
 ```bash
 uv run python -m py_compile main.py gui.py
 grep -c "NoQuoteSkip" main.py        # 7  (1 class + BudgetSkip subclass/doc + 3 raises + 1 except)
-grep -c "_window_allows" main.py     # 17 (1 def + 12 call sites + comments)
+grep -c "_window_allows" main.py     # 18 (1 def + 12 call sites + comments)
 grep -c "exempt_window" main.py      # 0  (removed 2025-12-08)
 grep -c "_gate_allows\\|_loss_allows\\|_sl_counting_open\\|_check_underlying_touch" main.py  # 0
 grep -n "cutoff" main.py             # entry cutoff 10:30
-grep -n "trig_close" main.py         # rule 6 (0.4R close-basis) wiring — locate & confirm
+grep -n "trig_close" main.py         # rule 6 (0.4R touch-basis) wiring — locate & confirm
 ```
 
 Each of these defs must appear exactly once:
@@ -249,3 +251,10 @@ threshold, near-ATM) — do not compare P/L across the three versions.
 - Rule 7 (Range×2) is fully ungated — fires both ways from minute 0, including profit-taking.
 - IREN-class failure fixed: after the window, a bullish close above 30MA/50MA now cuts a losing
   position instead of holding it.
+
+**2026-12-18 Rule 6 touch-basis update**:
+
+- Rule 6 (±0.4R vs `trig_close`) triggers immediately when the stock **touches** ±0.4R (via live
+  quote / forming post-fill bar on every 10 s poll, plus post-fill bar `high` / `low` for wicks)
+  instead of waiting for a 1-min candle close, for both favorable (take-profit) and adverse
+  (stop-loss) sides. Reference levels and 60-min protection window behavior remain unchanged.
