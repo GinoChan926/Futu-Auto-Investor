@@ -91,7 +91,7 @@ gated. Counters keep counting while a rule is HELD.
 | 4 | 1 close vs 50MA | fires only in profit | fires both ways |
 | 4a | 1 close vs 30MA | fires only in profit | fires both ways |
 | 5 | 1 close vs 100MA | fires only in profit | fires both ways |
-| 6 | 0.4R touch-basis: stock **touches** trigger-candle close ± 0.4R (live quote + post-fill bar high/low) | favorable side profit-only; adverse side frozen | both sides fire |
+| 6 | ±X·R touch-basis (default 0.4R, editable per row): stock **touches** trigger-candle close ± X·R (live quote + post-fill bar high/low) | favorable side profit-only; adverse side frozen | both sides fire |
 | 7 | 2 cumulative closes beyond the opening-range edge | **ungated** — counts + fires from minute 0, profit or loss | same |
 | 8 | Manual FLATTEN / LIMIT; 12:00 hard flat | never gated | never gated |
 
@@ -101,12 +101,13 @@ Notes:
   close back across the 9EMA / range edge zeroes that count. Re-arm guard: any tick change of the
   9EMA / 50MA / range rules resets that counter — needs 2 fresh closes.
 - Sub-tick tolerance: profit means exit price > entry + 0.001; break-even is ±0.001 → HELD.
-- Rule 6 is judged on **stock price touching ±0.4R vs the trigger candle's close** (`trig_close`,
-  falling back to the fill spot): checked intrabar on every 10 s poll via live stock quote and any
-  post-fill forming 1-min bar, plus each completed post-fill bar's `high` / `low` to catch wicks
-  between polls. Favorable = the direction the option is winning (LONG: touch ≥ ref + thr; PUT:
-  touch ≤ ref − thr); adverse is the losing direction. Adverse fires after the window even when
-  the option is losing — this is the IREN-class fix.
+- Rule 6 is judged on **stock price touching ±X·R vs the trigger candle's close** (`trig_close`,
+  falling back to the fill spot; `X = underlying_exit_r`, default `0.4`, user-editable per symbol in
+  both the setup panel and the monitor tab): checked intrabar on every 10 s poll via live stock
+  quote and any post-fill forming 1-min bar, plus each completed post-fill bar's `high` / `low` to
+  catch wicks between polls. Favorable = the direction the option is winning (LONG: touch ≥ ref +
+  thr; PUT: touch ≤ ref − thr); adverse is the losing direction. Adverse fires after the window
+  even when the option is losing — this is the IREN-class fix.
 - Rule 1 is implemented by the resting TP limit. "Entry spot" is still captured at fill for
   logging only.
 - Pre-fill ruling B: bars closed before the entry fill never feed counters or MA/0.4R checks.
@@ -130,7 +131,7 @@ Notes:
 | `budget_per_symbol` | 500 | sizing budget per symbol |
 | `contracts` | — | fixed-contracts mode sizing |
 | `strike_target_frac` | 0.1 | strike target as R offset from the range edge (the trigger threshold, near-ATM) |
-| `underlying_exit_r` | 0.4 | rule 6 threshold as a fraction of R (0 = off) |
+| `underlying_exit_r` | 0.4 (per GUI row) | rule 6 threshold as a fraction of R (editable per symbol in setup & monitor; 0 = off) |
 | `max_premium` | 0.0 | optional "filled above $x → instant reverse" fuse; **0 = off — keep off** |
 | `max_order_wait_sec` | 90 | entry fill wait before cancel/probe |
 
@@ -138,9 +139,11 @@ Notes:
 
 ## 8. GUI
 
-- One row per symbol; tp% and budget editable; APPLY pushes changes (TP re-arm included).
+- One row per symbol; tp%, budget, and Rule 6 R-multiple (e.g. `0.8` → `±0.8R`) editable per row
+  in both setup and monitor; APPLY pushes changes (TP re-arm and live Rule 6 R-multiple included).
 - Exit checkboxes labelled per rule ("2 consecutive closes vs 9EMA", "1 close vs 21EMA", …;
-  rule 6 reads "Stock touches ±0.4R vs trigger close").
+  rule 6 has an inline R-multiple input: `Stock touches ± [0.4] R vs trig close` in setup,
+  `± [0.4] R touch` in monitor).
 - FLATTEN and manual LIMIT are never window-gated and execute within ~0.5 s of clicking; both
   wait for the resting TP cancel to confirm (`cancel_and_wait`) before sending the new sell order.
   If a close fails or is unconfirmed, the position stays visible in the monitor (not marked `DONE`)

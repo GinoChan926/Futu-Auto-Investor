@@ -119,10 +119,11 @@ class _GuiLogBridge(logging.Handler):
 
 
 class TradeRow:
-    def __init__(self, symbol, expiry, strike, budget, om, tp, buy, exits, side="BOTH"):
+    def __init__(self, symbol, expiry, strike, budget, om, tp, buy, exits, side="BOTH", exit_r=0.4):
         self.side = side
         self.symbol, self.expiry, self.strike = symbol, expiry, strike
         self.budget, self.om, self.tp = budget, om, tp
+        self.exit_r = float(exit_r)
         self.buy, self.exits = dict(buy), dict(exits)
         self.iid = ""
 
@@ -175,6 +176,7 @@ class BotGUI(tk.Tk):
         self.custom_range_var = tk.StringVar(value="5")
         self.tp_mode = tk.StringVar(value="18")
         self.custom_tp_var = tk.StringVar(value="28")
+        self.exit_r_var = tk.StringVar(value="0.4")
         self.est_var = tk.StringVar(value="")
         self.exits = {k: tk.BooleanVar(value=True) for k, _ in EXIT_ROWS}
         self.buy_rules = {k: tk.BooleanVar(value=True) for k, _ in BUY_ROWS}
@@ -185,6 +187,7 @@ class BotGUI(tk.Tk):
         self.ed_custom_range = tk.StringVar(value="5")
         self.ed_tp_mode = tk.StringVar(value="18")
         self.ed_custom_tp = tk.StringVar(value="28")
+        self.ed_exit_r = tk.StringVar(value="0.4")
         self.ed_expiry = tk.StringVar(value="")
         self.ed_strike = tk.StringVar(value="")
         self.ed_buy = {k: tk.BooleanVar(value=True) for k, _ in BUY_ROWS}
@@ -371,8 +374,16 @@ class BotGUI(tk.Tk):
             row=r, column=0, sticky="w", pady=(8, 0))
         r += 1
         for i, (key, text) in enumerate(EXIT_ROWS):
-            ttk.Checkbutton(f3, text=text, variable=self.exits[key]).grid(
-                row=r + i // 2, column=i % 2, sticky="w", pady=1, padx=(0, 10))
+            if key == "r04":
+                rf = ttk.Frame(f3)
+                rf.grid(row=r + i // 2, column=i % 2, sticky="w", pady=1, padx=(0, 10))
+                ttk.Checkbutton(rf, text="Stock touches ±",
+                                variable=self.exits[key]).pack(side="left")
+                ttk.Entry(rf, textvariable=self.exit_r_var, width=4).pack(side="left")
+                ttk.Label(rf, text="R vs trig close").pack(side="left")
+            else:
+                ttk.Checkbutton(f3, text=text, variable=self.exits[key]).grid(
+                    row=r + i // 2, column=i % 2, sticky="w", pady=1, padx=(0, 10))
         r += (len(EXIT_ROWS) + 1) // 2
         ttk.Button(f3, text="＋ ADD TO TRADE LIST", command=self.add_to_cart).grid(
             row=r, column=0, sticky="ew", pady=(10, 3), ipady=4)
@@ -425,6 +436,16 @@ class BotGUI(tk.Tk):
             raise ValueError("TP must be a number in percent, e.g. 18 or 22.5")
         if not (0.01 <= v <= 5.0):
             raise ValueError("TP out of range (1%–500%)")
+        return v
+
+    def _exit_r(self, raw=None):
+        txt = (self.exit_r_var.get() if raw is None else raw).strip().rstrip("rR").strip()
+        try:
+            v = float(txt)
+        except ValueError:
+            raise ValueError("Rule 6 R-multiple must be a number > 0, e.g. 0.4 or 0.8")
+        if not (0 < v <= 20.0):
+            raise ValueError("Rule 6 R-multiple out of range (must be > 0 and ≤ 20)")
         return v
 
     # ------------------------------------------------------------- helpers
@@ -759,6 +780,7 @@ class BotGUI(tk.Tk):
             return
         try:
             budget, om, tp, buy = self._budget(), self._om(), self._tp(), self._panel_buy()
+            exit_r = self._exit_r()
         except Exception as e:
             messagebox.showerror("Invalid settings", str(e))
             return
@@ -771,7 +793,7 @@ class BotGUI(tk.Tk):
             return
         row = TradeRow(s, expiry, self._strike_sel(), budget, om, tp, buy,
                        {k: bool(v.get()) for k, v in self.exits.items()},
-                       side=side)
+                       side=side, exit_r=exit_r)
         row.iid = f"trade{self._cart_seq}"
         self._cart_seq += 1
         self.cart.append(row)
@@ -782,7 +804,7 @@ class BotGUI(tk.Tk):
             self.new_row_q.put(row)
             self._log(f"{row.symbol} added mid-session — engine starting (will catch up range from history)")
         self._log(f"Added {row.symbol} {row.expiry} K={row.strike_txt} | {row.om}m | "
-                  f"TP {row.tp * 100:g}% | ${row.budget:.0f} | side={row.side} | "
+                  f"TP {row.tp * 100:g}% | ±{row.exit_r:g}R | ${row.budget:.0f} | side={row.side} | "
                   f"buy={row.buy_txt} | exits={sum(row.exits.values())}/8")
 
     def _set_sym(self, s):
@@ -826,6 +848,7 @@ class BotGUI(tk.Tk):
         else:
             self.tp_mode.set("custom")
             self.custom_tp_var.set(f"{tp_pct:g}")
+        self.exit_r_var.set(f"{getattr(row, 'exit_r', 0.4):g}")
         for k, v in row.buy.items():
             self.buy_rules[k].set(v)
         for k, v in row.exits.items():
@@ -889,10 +912,12 @@ class BotGUI(tk.Tk):
             return
         try:
             tp, budget, om, buy = self._tp(), self._budget(), self._om(), self._panel_buy()
+            exit_r = self._exit_r()
         except Exception as e:
             messagebox.showerror("Invalid settings", str(e))
             return
         row.budget, row.om, row.tp, row.buy = budget, om, tp, buy
+        row.exit_r = exit_r
         row.exits = {k: bool(v.get()) for k, v in self.exits.items()}
         row.side = self._panel_side()
 
@@ -935,7 +960,7 @@ class BotGUI(tk.Tk):
             self.cart_tree.item(row.iid, values=vals)
             shown = tuple(self.cart_tree.item(row.iid, "values"))
             self._log(f"Updated {row.symbol}: {row.expiry} {row.strike_txt} | "
-                      f"{row.om}m | TP {row.tp * 100:g}% | ${row.budget:.0f} | "
+                      f"{row.om}m | TP {row.tp * 100:g}% | ±{row.exit_r:g}R | ${row.budget:.0f} | "
                       f"side={row.side} | buy={row.buy_txt} | "
                       f"exits={sum(row.exits.values())}/8")
             self._log(f"row now shows: {shown}")
@@ -967,7 +992,8 @@ class BotGUI(tk.Tk):
         data = {"saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "rows": [{"symbol": r.symbol, "expiry": r.expiry,
                           "strike": r.strike, "budget": r.budget, "om": r.om,
-                          "tp": r.tp, "buy": dict(r.buy), "exits": dict(r.exits),
+                          "tp": r.tp, "exit_r": getattr(r, "exit_r", 0.4),
+                          "buy": dict(r.buy), "exits": dict(r.exits),
                           "side": r.side} for r in self.cart]}
         try:
             with open(path, "w") as f:
@@ -1024,6 +1050,12 @@ class BotGUI(tk.Tk):
             except (TypeError, ValueError):
                 st = None
             buy_in = d.get("buy") or {}
+            try:
+                er = float(d["exit_r"]) if d.get("exit_r") not in (None, "") else 0.4
+                if er <= 0:
+                    er = 0.4
+            except (TypeError, ValueError):
+                er = 0.4
             row = TradeRow(
                 sym, str(d.get("expiry") or ""), st,
                 float(d.get("budget") or 500), int(d.get("om") or 5),
@@ -1031,7 +1063,7 @@ class BotGUI(tk.Tk):
                 {"breakout": bool(buy_in.get("breakout", True)),
                  "ma": bool(buy_in.get("ma", True))},
                 {k: bool((d.get("exits") or {}).get(k, True)) for k, _t in EXIT_ROWS},
-                side=str(d.get("side") or "BOTH"))
+                side=str(d.get("side") or "BOTH"), exit_r=er)
             row.iid = f"trade{self._cart_seq}"
             self._cart_seq += 1
             self.cart.append(row)
@@ -1097,6 +1129,7 @@ class BotGUI(tk.Tk):
             (getattr(r, "iid", ""), r.symbol, str(getattr(r, "expiry", ""))[:10],
              getattr(r, "strike", None), getattr(r, "budget", None),
              getattr(r, "om", None), getattr(r, "tp", None),
+             getattr(r, "exit_r", 0.4),
              tuple(sorted((k, bool(v)) for k, v in getattr(r, "buy", {}).items())),
              tuple(sorted((k, bool(v)) for k, v in getattr(r, "exits", {}).items())),
              getattr(r, "side", "BOTH"))
@@ -1397,6 +1430,7 @@ class BotGUI(tk.Tk):
                     self.status_q.put(("log",
                                        f"[skip] {row.symbol} — one engine per symbol, already running"))
                     return
+                exit_r = float(getattr(row, "exit_r", 0.4) or 0.4)
                 cfg = replace(cfg0,
                               symbols=(row.symbol,),
                               expiry_pick=row.expiry,
@@ -1404,6 +1438,7 @@ class BotGUI(tk.Tk):
                               budget_per_symbol=row.budget,
                               opening_minutes=row.om,
                               tp_pct=row.tp,
+                              underlying_exit_r=exit_r,
                               buy_rule_breakout=row.buy["breakout"],
                               buy_rule_ma=row.buy["ma"],
                               only_side=row.side)
@@ -1412,7 +1447,7 @@ class BotGUI(tk.Tk):
                 engines[row.symbol] = eng
                 self.status_q.put(("log",
                                    f"engine {row.symbol}: {row.om}m | TP {row.tp * 100:g}% | "
-                                   f"${row.budget:.0f}/sym | side={row.side} | "
+                                   f"±{exit_r:g}R | ${row.budget:.0f}/sym | side={row.side} | "
                                    f"buy={row.buy_txt} | "
                                    f"exits={sum(row.exits.values())}/8 ON"
                                    + (f"  {note}" if note else "")))
@@ -1592,6 +1627,9 @@ class BotGUI(tk.Tk):
                     eng.cfg.only_side = ch["side"]
                     msgs.append(f"direction → {ch['side']} (next entry honours it; "
                                 "an open position is untouched)")
+                if ch.get("exit_r") is not None:
+                    eng.cfg.underlying_exit_r = float(ch["exit_r"])
+                    msgs.append(f"±{eng.cfg.underlying_exit_r:g}R")
                 msgs.append(f"TP {ch['tp'] * 100:g}% | ${ch['budget']:g}/sym")
                 # rule-1 immediate re-arm: live position + % changed → cancel
                 # the resting TP and place the new price right now (no poll wait)
@@ -1800,8 +1838,17 @@ class BotGUI(tk.Tk):
         for i, (key, _text) in enumerate(EXIT_ROWS):
             v = tk.BooleanVar(value=True)
             self.live_checks[key] = v
-            ttk.Checkbutton(eg, text=EXIT_SHORT[key], variable=v, command=self._live_toggle).grid(
-                row=i // 2, column=i % 2, sticky="w")
+            if key == "r04":
+                rf = ttk.Frame(eg)
+                rf.grid(row=i // 2, column=i % 2, sticky="w")
+                ttk.Checkbutton(rf, text="±", variable=v, command=self._live_toggle).pack(side="left")
+                er_ent = ttk.Entry(rf, textvariable=self.ed_exit_r, width=4)
+                er_ent.pack(side="left")
+                er_ent.bind("<Return>", lambda _e: self._apply_edit())
+                ttk.Label(rf, text="R touch").pack(side="left")
+            else:
+                ttk.Checkbutton(eg, text=EXIT_SHORT[key], variable=v, command=self._live_toggle).grid(
+                    row=i // 2, column=i % 2, sticky="w")
 
         ttk.Button(right, text="✓ APPLY STRATEGY CHANGES", command=self._apply_edit).grid(
             row=13, column=0, sticky="ew", ipady=5, pady=(8, 2))
@@ -1826,6 +1873,7 @@ class BotGUI(tk.Tk):
         else:
             self.ed_tp_mode.set("custom")
             self.ed_custom_tp.set(f"{tp_pct:g}")
+        self.ed_exit_r.set(f"{cfg.underlying_exit_r:g}" if cfg.underlying_exit_r > 0 else "0.4")
         self.ed_buy["breakout"].set(bool(cfg.buy_rule_breakout))
         self.ed_buy["ma"].set(bool(cfg.buy_rule_ma))
         _side = getattr(cfg, "only_side", "BOTH")
@@ -1929,7 +1977,8 @@ class BotGUI(tk.Tk):
         data = {"saved_at": now_et().strftime("%Y-%m-%d %H:%M:%S"),
                 "rows": [{"symbol": r.symbol, "expiry": r.expiry,
                           "strike": r.strike, "budget": r.budget, "om": r.om,
-                          "tp": r.tp, "buy": dict(r.buy), "exits": dict(r.exits),
+                          "tp": r.tp, "exit_r": getattr(r, "exit_r", 0.4),
+                          "buy": dict(r.buy), "exits": dict(r.exits),
                           "side": r.side} for r in self.cart]}
         path = os.path.join(base, "trade_rows_%s.json"
                             % now_et().strftime("%Y-%m-%d"))
@@ -1977,6 +2026,7 @@ class BotGUI(tk.Tk):
         if not rows:
             return ""
         return repr([(r.symbol, r.expiry, r.strike, r.budget, r.om, r.tp,
+                      getattr(r, "exit_r", 0.4),
                       sorted(r.buy.items()), sorted(r.exits.items()), r.side)
                      for r in rows])
 
@@ -2045,6 +2095,7 @@ class BotGUI(tk.Tk):
             tp = float(txt) / 100.0
             if not (0.01 <= tp <= 5.0):
                 raise ValueError("TP out of range (1%–500%)")
+            exit_r = self._exit_r(self.ed_exit_r.get())
             buy = {k: bool(v.get()) for k, v in self.ed_buy.items()}
             if not any(buy.values()):
                 raise ValueError("tick at least one buying rule")
@@ -2069,6 +2120,7 @@ class BotGUI(tk.Tk):
             messagebox.showerror("Invalid settings", "check budget/strike/OM/TP numbers")
             return
         self.cmd_q.put(("EDIT", eng, {"budget": budget, "om": om, "tp": tp,
+                                      "exit_r": exit_r,
                                       "buy": buy, "expiry": expiry, "strike": strike,
                                       "side": side}))
         self._log(f"{eng.symbol}: strategy change queued — applied on the engine's next poll.")
@@ -2078,6 +2130,7 @@ class BotGUI(tk.Tk):
         row = next((r for r in self.cart if r.symbol == eng.symbol), None)
         if row is not None:
             row.budget, row.tp, row.om, row.side = budget, tp, om, side
+            row.exit_r = exit_r
             row.buy = dict(buy)
             if expiry:
                 row.expiry = expiry

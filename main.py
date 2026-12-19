@@ -1198,37 +1198,38 @@ class SymbolEngine:
             return
         ref_f = float(ref)
         thr = float(r_val) * self.cfg.underlying_exit_r
+        r_tag = f"{self.cfg.underlying_exit_r:g}R"
         ref_lbl = "trig-close" if pos.get("trig_close") else "entry-spot"
         up_lvl = ref_f + thr - 1e-9
         dn_lvl = ref_f - thr + 1e-9
         if pos["direction"] == LONG:
             if hi is not None and float(hi) >= up_lvl:           # favorable (止賺) — CALL
-                reason = ("stock touched %.2f vs %s %.2f +%.2f (0.4R)"
-                          % (float(hi), ref_lbl, ref_f, thr))
+                reason = ("stock touched %.2f vs %s %.2f +%.2f (%s)"
+                          % (float(hi), ref_lbl, ref_f, thr, r_tag))
                 if self._window_allows("r04", reason):
                     return self._close(reason)
             if self.position is not None and lo is not None and float(lo) <= dn_lvl:  # adverse (止蝕) — CALL
-                reason = ("stock touched %.2f vs %s %.2f -%.2f (0.4R)"
-                          % (float(lo), ref_lbl, ref_f, thr))
+                reason = ("stock touched %.2f vs %s %.2f -%.2f (%s)"
+                          % (float(lo), ref_lbl, ref_f, thr, r_tag))
                 if not self._in_protection_window():
                     return self._close(reason)
                 self._log_block_once(
                     "r04:adv",
-                    f"{reason} — HELD (0.4R adverse frozen in-window)")
+                    f"{reason} — HELD ({r_tag} adverse frozen in-window)")
         else:
             if lo is not None and float(lo) <= dn_lvl:           # favorable (止賺) — PUT
-                reason = ("stock touched %.2f vs %s %.2f -%.2f (0.4R)"
-                          % (float(lo), ref_lbl, ref_f, thr))
+                reason = ("stock touched %.2f vs %s %.2f -%.2f (%s)"
+                          % (float(lo), ref_lbl, ref_f, thr, r_tag))
                 if self._window_allows("r04", reason):
                     return self._close(reason)
             if self.position is not None and hi is not None and float(hi) >= up_lvl:  # adverse (止蝕) — PUT
-                reason = ("stock touched %.2f vs %s %.2f +%.2f (0.4R)"
-                          % (float(hi), ref_lbl, ref_f, thr))
+                reason = ("stock touched %.2f vs %s %.2f +%.2f (%s)"
+                          % (float(hi), ref_lbl, ref_f, thr, r_tag))
                 if not self._in_protection_window():
                     return self._close(reason)
                 self._log_block_once(
                     "r04:adv",
-                    f"{reason} — HELD (0.4R adverse frozen in-window)")
+                    f"{reason} — HELD ({r_tag} adverse frozen in-window)")
 
     def _check_r04_live_touch(self, sess=None, cutoff=None):
         """Intrabar 0.4R touch check run on every poll (every 10s), so a touch
